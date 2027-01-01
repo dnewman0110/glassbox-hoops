@@ -1,0 +1,17 @@
+{
+  "name": "glassbox-hoops",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-11-01",
+  "assets": { "directory": "./public", "binding": "ASSETS", "not_found_handling": "single-page-application",
+              "run_worker_first": ["/api/*", "/feed/*"] },
+  "kv_namespaces": [{ "binding": "DATA", "id": "dc38ca8ba69e4075a416af1544498333" }],
+  // 10:17 UTC daily = ~2-3am Pacific, after West Coast games have posted.
+  // Every 20 minutes: check which of today's games are final and pull new box scores.
+  "triggers": { "crons": ["17 10 * * *", "*/20 * * * *"] },
+  "observability": { "enabled": true },
+  "routes": [{ "pattern": "glassboxhoops.com", "custom_domain": true },
+             { "pattern": "www.glassboxhoops.com", "custom_domain": true }],
+  // Serve only on the real domain; no public *.workers.dev address.
+  "workers_dev": false,
+  "preview_urls": false
+}

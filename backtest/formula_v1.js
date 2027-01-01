@@ -1,0 +1,164 @@
+// Glassbox Hoops — the entire rating formula. Nothing else affects a rating.
+// This exact file runs in the browser (live sliders) and in the Worker (API).
+
+export const COMPONENTS = [
+  { key: 'off', label: 'Offensive efficiency', unit: 'ORtg', weight: 22,
+    help: 'Points produced per 100 possessions used (Dean Oliver offensive rating).' },
+  { key: 'def', label: 'Defense', unit: 'DRtg', weight: 18, lowerIsBetter: true,
+    help: 'Points allowed per 100 possessions (defensive rating). Lower is better, so the sign is flipped.' },
+  { key: 'usg', label: 'Usage load', unit: 'USG%', weight: 14,
+    help: 'Share of team possessions he finishes while on the floor.' },
+  { key: 'sos', label: 'Schedule strength', unit: 'SOS', weight: 12,
+    help: "His team's adjusted net rating minus its raw net rating: how much the schedule inflated or deflated the numbers." },
+  { key: 'ts', label: 'True shooting', unit: 'TS%', weight: 10,
+    help: 'PTS / (2 × (FGA + 0.44 × FTA)).' },
+  { key: 'ato', label: 'Playmaking', unit: 'AST/TO', weight: 8,
+    help: '(AST + 5) / (TOV + 5). The +5 keeps tiny samples from exploding.' },
+  { key: 'reb', label: 'Rebounding', unit: 'REB/40', weight: 8,
+    help: 'Total rebounds per 40 minutes.' },
+  { key: 'stk', label: 'Stocks', unit: 'STL+BLK/40', weight: 8,
+    help: 'Steals plus blocks per 40 minutes.' },
+];
+
+export const DEFAULTS = {
+  weights: Object.fromEntries(COMPONENTS.map(c => [c.key, c.weight])),
+  minutesK: 6,        // reliability = mpg / (mpg + K); mpg is minutes per TEAM game
+  replacement: -1.5,  // z-score a player is pulled toward when he barely plays
+  poolMpg: 10,        // players at or above this define the D-I mean and SD
+  zClip: 3,           // component z-scores are clipped to ±this
+  scaleMean: 65,      // OVR = scaleMean + scaleSd × Z, clamped to [20, 99]
+  scaleSd: 11,
+  teamTopN: 8,        // roster score = minutes-weighted mean of the top N by minutes
+  teamRoster: 40,     // team blend: roster score vs. results (adjusted net rating)
+  teamResults: 60,
+};
+
+export const TIERS = [
+  { min: 86, name: 'Elite' }, { min: 73, name: 'Standout' }, { min: 63, name: 'Starter' },
+  { min: 50, name: 'Rotation' }, { min: 0, name: 'Fringe' },
+];
+export const tierOf = ovr => TIERS.find(t => ovr >= t.min).name;
+
+const num = v => (typeof v === 'number' && isFinite(v) ? v : null);
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const round1 = v => Math.round(v * 10) / 10;
+
+function stats(values) {
+  const xs = values.filter(v => v !== null);
+  if (xs.length < 2) return { mean: xs[0] ?? 0, sd: 1, n: xs.length };
+  const mean = xs.reduce((a, b) => a + b, 0) / xs.length;
+  const sd = Math.sqrt(xs.reduce((a, b) => a + (b - mean) ** 2, 0) / xs.length) || 1;
+  return { mean, sd, n: xs.length };
+}
+
+// Raw component values for one player. Every input is a plain box-score stat.
+export function rawComponents(p, team) {
+  const min = num(p.min) || 0;
+  const per40 = v => (min > 0 && num(v) !== null ? (v / min) * 40 : null);
+  return {
+    off: num(p.ortg),
+    def: num(p.drtg),
+    usg: num(p.usg),
+    sos: team ? num(team.sos) : null,
+    ts: num(p.ts),
+    ato: num(p.ast) !== null && num(p.tov) !== null ? (p.ast + 5) / (p.tov + 5) : null,
+    reb: per40(p.reb),
+    stk: num(p.stl) !== null && num(p.blk) !== null ? per40(p.stl + p.blk) : null,
+  };
+}
+
+export function mergeSettings(s = {}) {
+  return { ...DEFAULTS, ...s, weights: { ...DEFAULTS.weights, ...(s.weights || {}) } };
+}
+
+export function computeRatings(dataset, settingsIn) {
+  const S = mergeSettings(settingsIn);
+  const teamsById = new Map(dataset.teams.map(t => [t.id, t]));
+  const wSum = COMPONENTS.reduce((a, c) => a + Math.max(0, S.weights[c.key]), 0) || 1;
+
+  // 1. raw components + minutes per team game
+  const rows = dataset.players.map(p => {
+    const team = teamsById.get(p.teamId);
+    const teamGames = (team && team.games) || p.g || 1;
+    return { p, team, mpg: (p.min || 0) / teamGames, raw: rawComponents(p, team) };
+  });
+
+  // 2. D-I mean and SD of each component, over players who actually play
+  const pool = rows.filter(r => r.mpg >= S.poolMpg);
+  const basis = pool.length >= 30 ? pool : rows;
+  const dist = {};
+  for (const c of COMPONENTS) dist[c.key] = stats(basis.map(r => r.raw[c.key]));
+
+  // 3. z-scores -> weighted composite -> shrink toward replacement by playing time
+  for (const r of rows) {
+    r.z = {}; r.contrib = {};
+    let composite = 0;
+    for (const c of COMPONENTS) {
+      const v = r.raw[c.key];
+      let z = v === null ? 0 : ((v - dist[c.key].mean) / dist[c.key].sd) * (c.lowerIsBetter ? -1 : 1);
+      z = clamp(z, -S.zClip, S.zClip);
+      r.z[c.key] = z;
+      r.contrib[c.key] = (Math.max(0, S.weights[c.key]) / wSum) * z;
+      composite += r.contrib[c.key];
+    }
+    r.composite = composite;
+    r.reliability = r.mpg / (r.mpg + S.minutesK);
+    r.adjusted = r.reliability * composite + (1 - r.reliability) * S.replacement;
+  }
+
+  // 4. put it on the 20-99 scale
+  const adjDist = stats(basis.map(r => r.adjusted));
+  for (const r of rows) {
+    r.Z = (r.adjusted - adjDist.mean) / adjDist.sd;
+    r.ovr = round1(clamp(S.scaleMean + S.scaleSd * r.Z, 20, 99));
+  }
+
+  const players = rows.map(r => ({
+    id: r.p.id, name: r.p.name, teamId: r.p.teamId, team: r.team ? r.team.name : '',
+    conf: r.team ? r.team.conf : '', pos: r.p.pos || '', g: r.p.g, min: r.p.min,
+    mpg: round1(r.mpg), qualified: r.mpg >= S.poolMpg,
+    ovr: r.ovr, tier: tierOf(r.ovr), raw: r.raw, z: r.z, contrib: r.contrib,
+    composite: r.composite, reliability: r.reliability, adjusted: r.adjusted, Z: r.Z,
+    ppg: r.p.g ? round1((r.p.pts || 0) / r.p.g) : 0,
+    rpg: r.p.g ? round1((r.p.reb || 0) / r.p.g) : 0,
+    apg: r.p.g ? round1((r.p.ast || 0) / r.p.g) : 0,
+  })).sort((a, b) => b.ovr - a.ovr || b.adjusted - a.adjusted);
+  players.forEach((p, i) => { p.rank = i + 1; });
+
+  // 5. teams: roster score (top N by minutes, minutes-weighted) blended with results
+  const byTeam = new Map();
+  for (const r of rows) {
+    if (!byTeam.has(r.p.teamId)) byTeam.set(r.p.teamId, []);
+    byTeam.get(r.p.teamId).push(r);
+  }
+  const teamRows = dataset.teams.map(t => {
+    const top = (byTeam.get(t.id) || []).sort((a, b) => (b.p.min || 0) - (a.p.min || 0)).slice(0, S.teamTopN);
+    const mins = top.reduce((a, r) => a + (r.p.min || 0), 0);
+    const roster = mins > 0 ? top.reduce((a, r) => a + r.adjusted * (r.p.min || 0), 0) / mins : null;
+    return { t, roster, net: num(t.adjNet), topIds: top.map(r => r.p.id) };
+  });
+  const rosterDist = stats(teamRows.map(r => r.roster));
+  const netDist = stats(teamRows.map(r => r.net));
+  const haveNet = netDist.n >= 2;
+  const wr = Math.max(0, S.teamRoster), wn = haveNet ? Math.max(0, S.teamResults) : 0;
+  const tw = wr + wn || 1;
+  for (const r of teamRows) {
+    r.rosterZ = r.roster === null ? 0 : (r.roster - rosterDist.mean) / rosterDist.sd;
+    r.netZ = r.net === null ? 0 : (r.net - netDist.mean) / netDist.sd;
+    r.blend = (wr * r.rosterZ + wn * r.netZ) / tw;
+  }
+  const blendDist = stats(teamRows.map(r => r.blend));
+  const teams = teamRows.map(r => {
+    const Z = (r.blend - blendDist.mean) / blendDist.sd;
+    return {
+      id: r.t.id, name: r.t.name, conf: r.t.conf, games: r.t.games, wins: r.t.wins, losses: r.t.losses,
+      adjO: r.t.adjO, adjD: r.t.adjD, adjNet: r.t.adjNet, sos: r.t.sos,
+      rosterZ: r.rosterZ, netZ: r.netZ, blend: r.blend, Z, topIds: r.topIds,
+      ovr: round1(clamp(S.scaleMean + S.scaleSd * Z, 20, 99)),
+    };
+  }).sort((a, b) => b.ovr - a.ovr || b.blend - a.blend);
+  teams.forEach((t, i) => { t.rank = i + 1; });
+
+  return { settings: S, weightSum: wSum, dist, adjDist, poolSize: basis.length, players, teams,
+    teamDist: { roster: rosterDist, net: netDist, blend: blendDist, resultsUsed: haveNet } };
+}
