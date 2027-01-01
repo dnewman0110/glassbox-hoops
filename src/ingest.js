@@ -36,6 +36,7 @@ export function normalizePlayer(s) {
   const ts = n(s.trueShootingPct);
   return {
     id: s.athleteId, name: s.name, teamId: s.teamId, pos: s.position || '',
+    ...(s.athleteSourceId ? { espn: String(s.athleteSourceId) } : {}),   // ESPN's id, for matching live box scores
     g: n(s.games) || 0, gs: n(s.starts) || 0, min: n(s.minutes) || 0,
     pts: n(s.points), reb: n(s.rebounds && s.rebounds.total), ast: n(s.assists), tov: n(s.turnovers),
     stl: n(s.steals), blk: n(s.blocks), usg: n(s.usage), ortg: n(s.offensiveRating), drtg: n(s.defensiveRating),
@@ -246,4 +247,120 @@ export async function ingest({ apiKey, season, fetchImpl = fetch, log = () => {}
     days: dayList,                      // every day pulled; the Worker stores these separately
     positionCache: positions.cache,
   };
+}
+
+// ---------- live box scores (ESPN's public game summary, no key) ----------
+// While a game is being played, and until the stats API has its box score, lines come from
+// ESPN's summary for that game. They carry src: 'espn'; a game that is not over yet also
+// carries live: 1, and nothing that counts toward the season (percentiles, schedule strength,
+// the bracket, the feed) uses a live line.
+const normName = s => String(s || '').normalize('NFD').replace(/[^a-zA-Z]/g, '').toLowerCase();
+
+// Lookups from ESPN's ids (or, failing that, team + name) to the dataset's players.
+export function playerIndex(players) {
+  const byEspn = new Map(), byName = new Map();
+  for (const p of players) {
+    if (p.espn) byEspn.set(String(p.espn), p);
+    byName.set(`${p.teamId}:${normName(p.name)}`, p);
+  }
+  return { byEspn, byName };
+}
+
+// One game's lines from an ESPN summary. game: its entry in the slate (fetchSlate).
+export function espnLines(summary, game, teams, index) {
+  const ours = new Map(teams.filter(t => t.espn).map(t => [String(t.espn), t]));
+  const comp = ((summary.header || {}).competitions || [])[0] || {};
+  const done = !!(comp.status && comp.status.type && comp.status.type.completed);
+  const sides = (comp.competitors || []).map(c => ({ espn: String(c.id), home: c.homeAway === 'home', pts: c.score === undefined || c.score === '' ? null : +c.score }));
+  const out = [];
+  for (const block of ((summary.boxscore || {}).players) || []) {
+    const espnId = String((block.team || {}).id), team = ours.get(espnId);
+    if (!team) continue;                                   // not a Division I team
+    const me = sides.find(s => s.espn === espnId), them = sides.find(s => s.espn !== espnId);
+    if (!me || !them) continue;
+    const opp = ours.get(them.espn);
+    const oppName = opp ? opp.name : (me.home ? game.away.name : game.home.name) || '';
+    const st = (block.statistics || [])[0] || {};
+    const col = Object.fromEntries((st.keys || []).map((k, i) => [k, i]));
+    for (const a of st.athletes || []) {
+      if (a.didNotPlay || !a.stats || !a.stats.length) continue;
+      const v = k => { const x = a.stats[col[k]]; return x === undefined ? 0 : +x || 0; };
+      const pair = k => { const [m, t] = String(a.stats[col[k]] ?? '').split('-'); return [+m || 0, +t || 0]; };
+      const min = v('minutes');
+      if (!(min > 0)) continue;
+      const [fgm, fga] = pair('fieldGoalsMade-fieldGoalsAttempted');
+      const [tpm, tpa] = pair('threePointFieldGoalsMade-threePointFieldGoalsAttempted');
+      const [ftm, fta] = pair('freeThrowsMade-freeThrowsAttempted');
+      const ath = a.athlete || {};
+      const known = index.byEspn.get(String(ath.id)) || index.byName.get(`${team.id}:${normName(ath.displayName)}`);
+      const listed = ath.position && usable(ath.position.abbreviation) ? ath.position.abbreviation : '';
+      const line = {
+        id: known ? known.id : `e${ath.id}`, name: ath.displayName || (known && known.name) || '', pos: listed || (known && known.pos) || '',
+        gameId: `e${game.id}`, teamId: team.id, team: team.name, oppId: opp ? opp.id : `e${them.espn}`, opp: oppName,
+        site: comp.neutralSite ? 'n' : me.home ? 'h' : 'a', cg: !!game.cg, teamPts: me.pts, oppPts: them.pts,
+        starter: !!a.starter, min, pts: v('points'), fgm, fga, tpm, tpa, ftm, fta,
+        orb: v('offensiveRebounds'), drb: v('defensiveRebounds'), ast: v('assists'), stl: v('steals'), blk: v('blocks'),
+        tov: v('turnovers'), pf: v('fouls'), src: 'espn',
+      };
+      if (!done) line.live = 1;
+      out.push(line);
+    }
+  }
+  return out;
+}
+
+export async function fetchSummary(gameId, fetchImpl = fetch) {
+  const res = await fetchImpl(new URL(`${ESPN}/summary?event=${gameId}`), { headers: { Accept: 'application/json' } });
+  if (!res.ok) throw new Error(`ESPN summary ${gameId} -> HTTP ${res.status}`);
+  return res.json();
+}
+
+// Which games the stats API's lines already cover: a game is its two teams.
+const pairKey = (a, b) => `${a}:${b}`;
+export function coveredBy(lines, game, teams) {
+  const ours = new Set(teams.map(t => t.id));
+  const h = game.home.id, a = game.away.id;
+  if (h !== null && a !== null) return lines.some(l => (l.teamId === h && l.oppId === a) || (l.teamId === a && l.oppId === h));
+  const t = h !== null ? h : a;
+  return lines.some(l => l.teamId === t && !ours.has(l.oppId));
+}
+
+const POST_RETRY_MS = 3 * 60e3;
+// Which games to read from ESPN on this check, most overdue first, at most `max`:
+// every game in progress, and every finished game that has no final lines yet.
+// fetched: { [game id]: time of the last read }.
+export function liveGames(slate, lines, teams, fetched = {}, max = 30, now = 0) {
+  const official = lines.filter(l => l.src !== 'espn');
+  const espnFinal = new Set(lines.filter(l => l.src === 'espn' && !l.live).map(l => l.gameId));
+  // A finished game ESPN has no final box score for is asked about again every few minutes, not every check.
+  const want = slate.filter(g => g.state === 'in'
+    || (g.state === 'post' && !espnFinal.has(`e${g.id}`) && !coveredBy(official, g, teams)
+      && !(now && fetched[g.id] && now - fetched[g.id] < POST_RETRY_MS)));
+  // Finished games first (one read makes them final), then whichever was read longest ago.
+  return want.sort((x, y) => (x.state === 'post' ? 0 : 1) - (y.state === 'post' ? 0 : 1) || (fetched[x.id] || 0) - (fetched[y.id] || 0)).slice(0, max);
+}
+
+// Put the pieces of a day together: the stats API's lines win for every game they cover,
+// ESPN's lines fill in the rest. fresh: { [game id]: lines just read from ESPN }.
+export function mergeLines(official, espn, fresh, slate, teams) {
+  const byGame = new Map();
+  for (const l of espn) { if (!byGame.has(l.gameId)) byGame.set(l.gameId, []); byGame.get(l.gameId).push(l); }
+  for (const [id, lines] of Object.entries(fresh)) if (lines.length) byGame.set(`e${id}`, lines);
+  const games = new Map(slate.map(g => [`e${g.id}`, g]));
+  const out = [...official];
+  for (const [gameId, lines] of byGame) {
+    const g = games.get(gameId);
+    if (!g || g.state === 'off' || coveredBy(official, g, teams)) continue;
+    out.push(...lines);
+  }
+  return out;
+}
+
+// When the next check has anything to do: now if a game is on or a finished game is waiting,
+// otherwise shortly before the next tip-off (and at least every 20 minutes, in case of changes).
+export function nextCheck(slate, pending, now) {
+  if (pending || slate.some(g => g.state === 'in')) return now;
+  const starts = slate.filter(g => g.state === 'pre').map(g => Date.parse(g.start)).filter(t => isFinite(t));
+  const next = starts.length ? Math.min(...starts) - 2 * 60e3 : Infinity;
+  return Math.max(now, Math.min(next, now + 20 * 60e3));
 }

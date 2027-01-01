@@ -1,14 +1,17 @@
 import { computeRatings, computeBracket, rateDay, BRACKET, COMPONENTS, DEFAULTS, GAME } from '../public/formula.js';
 import { buildDist, confKey, confLabel, dayStatus, filterLines, lineResult, percentile, performersText, prettyDay, resolveConfs, trackTiming } from '../public/shared.js';
-import { ingest, fetchSlate, pullDay, gameDay, scheduleStrength, buildResults } from './ingest.js';
+import { ingest, fetchSlate, pullDay, gameDay, scheduleStrength, buildResults, espnLines, fetchSummary, liveGames, mergeLines, nextCheck, playerIndex } from './ingest.js';
 
 const KEY = 'dataset:current';
 const DAY_KEY = 'daily:', LIVE_KEY = 'live:', POS_KEY = 'positions', DIST_KEY = 'dist:season';
 // Game days are kept 200 days so a whole season (Nov-Apr) is available for percentiles.
 const DAY_TTL = 200 * 86400, POS_TTL = 7 * 86400, LIVE_TTL = 3 * 86400;
 const NIGHTLY = '17 10 * * *';
-// Same-day updates: at most one box-score pull per PULL_GAP while games are finishing.
+// Same-day updates: at most one stats-API pull per PULL_GAP while games are finishing.
 const PULL_GAP_MS = 25 * 60e3, MAX_PULLS_PER_DAY = 24, MAX_PULLS_AFTER_DONE = 3;
+// ESPN game summaries read per one-minute check; on a night with more games in progress than this they take turns.
+const MAX_LIVE_READS = 30, LATE_MS = 20 * 60e3;
+const HOST = 'glassboxhoops.com';
 const isDate = s => /^\d{4}-\d{2}-\d{2}$/.test(s || '');
 const json = (body, init = {}) => new Response(typeof body === 'string' ? body : JSON.stringify(body), {
   ...init, headers: { 'content-type': 'application/json; charset=utf-8', 'access-control-allow-origin': '*',
@@ -55,7 +58,8 @@ async function seasonDays(env, dataset) {
   const days = [];
   for (const d of dates) {
     const day = await env.DATA.get(DAY_KEY + d, 'json');
-    if (day) days.push(day);
+    // A game still in progress counts toward nothing: not percentiles, schedule strength or the bracket.
+    if (day) days.push(day.lines && day.lines.some(l => l.live) ? { ...day, lines: day.lines.filter(l => !l.live) } : day);
   }
   return days;
 }
@@ -101,7 +105,12 @@ async function refresh(env, days = 3) {
   // The schedule/status block (slate) comes from the live check, so keep it when re-storing a day.
   for (const d of dayList) {
     const old = await env.DATA.get(DAY_KEY + d.date, 'json');
-    if (old && old.slate) { d.slate = old.slate; d.updatedAt = old.updatedAt; d.timing = old.timing; }
+    if (old && old.slate) {
+      d.slate = old.slate; d.updatedAt = old.updatedAt; d.timing = old.timing;
+      // Games the stats API does not have yet keep the lines read from ESPN.
+      d.lines = mergeLines(d.lines, (old.lines || []).filter(l => l.src === 'espn'), {}, old.slate, dataset.teams);
+      d.games = new Set(d.lines.filter(l => !l.live).map(l => l.gameId)).size;
+    }
     await env.DATA.put(DAY_KEY + d.date, JSON.stringify(d), { expirationTtl: DAY_TTL });
   }
   // The cache expires weekly so positions ESPN adds or corrects later are picked up.
@@ -123,47 +132,111 @@ async function refresh(env, days = 3) {
   return dataset.meta;
 }
 
-// The same-day check, every 20 minutes. ESPN's scoreboard (free) says which games are final;
-// the stats API is only called when there are finished games we do not have lines for yet.
+// The live check, every minute. ESPN's scoreboard (free) says which games are on or final.
+// Games in progress get their box score from ESPN's game summary on every check, so the day's
+// list moves during the game; the stats API is still called, sparingly, for finished games.
 async function liveTick(env, now = new Date()) {
-  const date = gameDay(now);
+  const date = gameDay(now), t = now.getTime();
+  const state = (await env.DATA.get(LIVE_KEY + date, 'json')) || { have: 0, pulledAt: 0, pulls: 0, afterDone: 0, sig: '' };
+  state.fetched ||= {};
+  if (state.nextAt > t) return { date, idleUntil: new Date(state.nextAt).toISOString() };
+  const saveState = () => env.DATA.put(LIVE_KEY + date, JSON.stringify(state), { expirationTtl: LIVE_TTL });
   const text = await env.DATA.get(KEY);
   if (!text || !env.CBBD_API_KEY) return { date, skipped: 'no dataset yet' };
   const dataset = JSON.parse(text);
   const slate = await fetchSlate(date, dataset.teams);
-  if (!slate.length) return { date, games: 0 };
-  const state = (await env.DATA.get(LIVE_KEY + date, 'json')) || { have: 0, pulledAt: 0, pulls: 0, afterDone: 0, sig: '' };
+  if (!slate.length) {   // no games today, or ESPN did not answer: look again soon if games were on
+    state.nextAt = t + (state.sig ? 2 : 20) * 60e3; await saveState();
+    return { date, games: 0 };
+  }
   const playing = slate.filter(g => g.state !== 'off');
   const finals = playing.filter(g => g.state === 'post').length, allDone = playing.length > 0 && finals === playing.length;
   const sig = slate.map(g => g.state[1]).join('');
-  const wantPull = finals > state.have && state.pulls < MAX_PULLS_PER_DAY
-    && (allDone ? state.afterDone < MAX_PULLS_AFTER_DONE : now.getTime() - state.pulledAt >= PULL_GAP_MS);
-  if (!wantPull && sig === state.sig) return { date, finals, total: playing.length, changed: false };
 
   let day = (await env.DATA.get(DAY_KEY + date, 'json')) || { date, games: 0, lines: [] };
-  const timing = day.timing || {};
+  let official = day.lines.filter(l => l.src !== 'espn');
+  const espnOld = day.lines.filter(l => l.src === 'espn');
+  const gamesIn = lines => new Set(lines.map(l => l.gameId)).size;
+
+  // Stats API: at most one pull per PULL_GAP, and only considered every fifth minute so that two
+  // checks a minute apart can never both decide to pull.
+  const wantPull = now.getUTCMinutes() % 5 === 0 && finals > state.have && state.pulls < MAX_PULLS_PER_DAY
+    && t - state.pulledAt >= PULL_GAP_MS && (!allDone || state.afterDone < MAX_PULLS_AFTER_DONE);
+  let pulled = false;
   if (wantPull) {
-    const pulled = await pullDay({ apiKey: env.CBBD_API_KEY, day: date, teams: dataset.teams, players: dataset.players });
-    if (pulled.games >= day.games) day = pulled;
-    state.have = day.games; state.pulledAt = now.getTime(); state.pulls++; if (allDone) state.afterDone++;
+    state.pulledAt = t; state.pulls++; if (allDone) state.afterDone++;
+    try {
+      const got = await pullDay({ apiKey: env.CBBD_API_KEY, day: date, teams: dataset.teams, players: dataset.players });
+      if (got.games >= gamesIn(official)) official = got.lines;
+      state.have = gamesIn(official); pulled = true;
+    } catch (err) { console.error(`stats API pull failed: ${err.message}`); }
   }
-  day.slate = slate; day.updatedAt = now.toISOString();
-  // On record for every game: when it was first seen final and when its box score arrived.
-  day.timing = trackTiming(timing, slate, day.lines, dataset.teams, day.updatedAt);
-  await env.DATA.put(DAY_KEY + date, JSON.stringify(day), { expirationTtl: DAY_TTL });
-  if (wantPull && day.lines.length) {
-    // Keep the copy that ships with the dataset pointing at the newest day.
-    if (!dataset.daily || dataset.daily.date <= date) dataset.daily = day;
+
+  // ESPN: every game in progress, and every finished game with no final lines yet.
+  const targets = liveGames(slate, [...official, ...espnOld], dataset.teams, state.fetched, MAX_LIVE_READS, t);
+  const fresh = {}; let failed = 0;
+  if (targets.length) {
+    const index = playerIndex(dataset.players), queue = [...targets];
+    const worker = async () => {
+      for (let g = queue.shift(); g; g = queue.shift()) {
+        try { fresh[g.id] = espnLines(await fetchSummary(g.id), g, dataset.teams, index); state.fetched[g.id] = t; }
+        catch (err) { failed++; }
+      }
+    };
+    await Promise.all(Array.from({ length: 6 }, worker));
+  }
+
+  const lines = mergeLines(official, espnOld, fresh, slate, dataset.teams);
+  const settled = lines.filter(l => !l.live);
+  if (pulled || targets.length || sig !== state.sig) {
+    const updatedAt = now.toISOString();
+    // On record for every game: when it was first seen final and when its box score arrived.
+    const timing = trackTiming(day.timing || {}, slate, settled, dataset.teams, updatedAt);
+    day = { ...day, date, games: gamesIn(settled), lines, slate, updatedAt, timing };
+    await env.DATA.put(DAY_KEY + date, JSON.stringify(day), { expirationTtl: DAY_TTL });
+  }
+  const newDay = lines.length > 0 && !(dataset.meta.dailyDates || []).includes(date);
+  if ((pulled && official.length) || newDay) {
+    // Keep the copy that ships with the dataset pointing at the newest day that has final lines.
+    if (pulled && official.length && (!dataset.daily || dataset.daily.date <= date)) dataset.daily = { ...day, lines: settled };
     dataset.meta.dailyDates = [...new Set([date, ...(dataset.meta.dailyDates || [])])].sort().reverse();
     dataset.meta.liveAt = day.updatedAt;
     await env.DATA.put(KEY, JSON.stringify(dataset));
-    await rebuildDist(env, dataset);
+    if (pulled) await rebuildDist(env, dataset);
+  }
+  // A finished game with no box score from either source after 20 minutes is worth a look.
+  const late = Object.entries(day.timing || {}).filter(([, g]) => !g.lines && !g.alerted && t - Date.parse(g.final) > LATE_MS);
+  if (late.length) {
+    for (const [, g] of late) g.alerted = true;
+    await env.DATA.put(DAY_KEY + date, JSON.stringify(day), { expirationTtl: DAY_TTL });
+    await notify(env, 'Glassbox: box score missing', `Final for 20+ minutes with no box score: ${late.map(([, g]) => g.name).join('; ')}`);
   }
   state.sig = sig;
-  await env.DATA.put(LIVE_KEY + date, JSON.stringify(state), { expirationTtl: LIVE_TTL });
-  const waiting = Object.values(day.timing).filter(t => !t.lines).map(t => t.name);
-  console.log(`live ${date}: ${finals}/${playing.length} final, lines for ${day.games} games, pulled=${wantPull} (${state.pulls} today)${waiting.length ? `, final but no box score yet: ${waiting.join('; ')}` : ''}`);
-  return { date, finals, total: playing.length, linesForGames: day.games, pulled: wantPull, pullsToday: state.pulls };
+  const pending = liveGames(slate, lines, dataset.teams).some(g => g.state === 'post');
+  state.nextAt = nextCheck(slate, pending, t);
+  await saveState();
+  const liveNow = playing.filter(g => g.state === 'in').length;
+  if (pulled || targets.length) console.log(`live ${date}: ${liveNow} in progress, ${finals}/${playing.length} final, ESPN read ${targets.length} (${failed} failed), stats API pulled=${pulled} (${state.pulls} today), ${lines.length} lines`);
+  return { date, inProgress: liveNow, finals, total: playing.length, espnReads: targets.length, espnFailed: failed, pulled, pullsToday: state.pulls, lines: lines.length };
+}
+
+// Phone alert through ntfy (the NTFY_TOPIC secret). Never throws; does nothing without a topic.
+async function notify(env, title, message) {
+  const topic = String(env.NTFY_TOPIC || '').trim();
+  if (!topic) return false;
+  try {
+    const res = await fetch(`https://ntfy.sh/${topic}`, { method: 'POST', body: message,
+      headers: { Title: title.replace(/[^\x20-\x7e]/g, ''), Priority: 'high', Tags: 'basketball', Click: 'https://glassboxhoops.com/' } });
+    return res.ok;
+  } catch { return false; }
+}
+// A failing job is reported once an hour at most, and only when the message changes.
+async function reportFailure(env, job, err) {
+  console.error(`${job} failed`, err);
+  const key = `alert:${job}`, msg = String((err && err.message) || err);
+  if ((await env.DATA.get(key)) === msg) return;
+  await env.DATA.put(key, msg, { expirationTtl: 3600 });
+  await notify(env, `Glassbox: ${job} failed`, msg);
 }
 
 async function loadDay(env, dataset, date) {
@@ -180,8 +253,15 @@ async function dailyRatings(env, request, url) {
   const date = url.searchParams.get('date');
   const day = date && !isDate(date) ? null : await loadDay(env, dataset, date);
   if (!day) return json({ error: 'no games stored for that date', dates }, { status: 404 });
-  const fresh = { headers: { 'cache-control': 'public, max-age=60' } };
-  if (url.searchParams.get('raw') === '1') return json({ ...day, dates }, fresh);
+  const fresh = { headers: { 'cache-control': 'public, max-age=20' } };
+  const dist = await env.DATA.get(DIST_KEY, 'json');
+  const distOk = dist && dist.season === dataset.meta.season;
+  if (url.searchParams.get('raw') === '1') {
+    // pct: each line's season percentile under the published formula, keyed "gameId:playerId".
+    const pct = {};
+    if (distOk) for (const l of rateDay(day, dataset.teams)) pct[`${l.gameId}:${l.id}`] = percentile(dist.conf[l.conf], l.rating);
+    return json({ ...day, dates, pct }, fresh);
+  }
   const asked = url.searchParams.get('conf') || '';
   const confs = resolveConfs(asked, dataset.teams);
   if (asked && !confs.length) {
@@ -192,8 +272,6 @@ async function dailyRatings(env, request, url) {
   const lines = filterLines(rateDay(day, dataset.teams), confs, cg);
   lines.forEach((l, i) => { l.rank = i + 1; });
   // pct: share of the player's conference's performances this season (10+ min) this line beats.
-  const dist = await env.DATA.get(DIST_KEY, 'json');
-  const distOk = dist && dist.season === dataset.meta.season;
   if (distOk) for (const l of lines) l.pct = percentile(dist.conf[l.conf], l.rating);
   const limit = Math.max(1, Math.min(2000, +url.searchParams.get('limit') || 2000));
   return json({ date: day.date, conferences: confs, conferenceGamesOnly: cg, status, updatedAt: day.updatedAt || dataset.meta.updatedAt,
@@ -241,7 +319,7 @@ async function feed(env, request, url) {
     const status = dayStatus(day, dataset.teams, confs);
     if (!status.complete) continue;                               // wait until those conferences are done
     const rows = filterLines(rateDay(day, dataset.teams), confs);
-    if (!rows.length) continue;
+    if (!rows.length || rows.some(l => l.live)) continue;
     const link = `${site}/#/daily?d=${date}${confs.length ? '&c=' + encodeURIComponent(confs.join(',')) : ''}`;
     const items = rows.slice(0, 10).map(l => `<li><b>${xml(l.name)}</b>, ${xml(l.team)}: ${l.pts} pts, ${l.reb} reb, ${l.ast} ast, ${xml(lineResult(l))} (Game rating ${l.rating})</li>`).join('');
     entries.push(`<entry><title>${xml(`Top performers in ${confLabel(confs)}, ${prettyDay(date)}`)}</title>
@@ -260,8 +338,23 @@ ${entries.join('\n')}
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
+    // One address: https on the bare domain.
+    if (url.hostname === `www.${HOST}` || (url.hostname === HOST && url.protocol === 'http:')) {
+      url.hostname = HOST; url.protocol = 'https:';
+      return Response.redirect(url.toString(), 301);
+    }
+    // Public API and feed answers are kept at the edge for as long as their cache-control says,
+    // so a burst of readers (or a bot asking every minute) does not redo the same arithmetic.
+    const cacheable = request.method === 'GET' && (url.pathname.startsWith('/api/') || url.pathname.startsWith('/feed/'));
+    const cache = cacheable && typeof caches !== 'undefined' ? caches.default : null;
+    if (cache) { const hit = await cache.match(request); if (hit) return hit; }
+    const res = await this.route(request, env, url);
+    if (cache && res.status === 200 && /max-age=[1-9]/.test(res.headers.get('cache-control') || '')) ctx.waitUntil(cache.put(request, res.clone()));
+    return res;
+  },
+  async route(request, env, url) {
     try {
       if (url.pathname === '/api/dataset') return json(await loadDataset(env, request));
       if (url.pathname === '/api/formula') return json({ components: COMPONENTS, defaults: DEFAULTS, game: GAME, source: '/formula.js' });
@@ -317,7 +410,7 @@ export default {
     return env.ASSETS.fetch(request);
   },
   async scheduled(event, env, ctx) {
-    const job = event.cron === NIGHTLY ? refresh(env) : liveTick(env);
-    ctx.waitUntil(job.catch(err => console.error(`${event.cron} failed`, err)));
+    const nightly = event.cron === NIGHTLY;
+    ctx.waitUntil((nightly ? refresh(env) : liveTick(env, new Date(event.scheduledTime || Date.now()))).catch(err => reportFailure(env, nightly ? 'nightly refresh' : 'live check', err)));
   },
 };

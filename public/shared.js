@@ -77,7 +77,8 @@ export const prettyDay = iso => new Date(`${iso}T12:00:00Z`).toLocaleDateString(
 export const confLabel = confs => (confs.length ? `the ${confs.join(', ').replace(/, ([^,]*)$/, ' and $1')}` : 'Division I');
 export const lineResult = l => {
   const where = l.site === 'h' ? 'vs' : l.site === 'a' ? 'at' : 'vs (N)';
-  const score = l.oppPts === null || l.oppPts === undefined ? '' : `${l.teamPts > l.oppPts ? 'W' : 'L'} ${l.teamPts}-${l.oppPts} `;
+  // A game still being played has a score but no winner yet.
+  const score = l.oppPts === null || l.oppPts === undefined ? '' : `${l.live ? '' : l.teamPts > l.oppPts ? 'W ' : 'L '}${l.teamPts}-${l.oppPts} `;
   return `${score}${where} ${l.opp}`;
 };
 const statLine = l => [`${l.pts} pts`, `${l.reb} reb`, `${l.ast} ast`, l.stl >= 3 ? `${l.stl} stl` : '', l.blk >= 3 ? `${l.blk} blk` : ''].filter(Boolean).join(', ');

@@ -132,12 +132,16 @@ const allConfs = () => [...new Set(dataset.teams.map(t => t.conf).filter(Boolean
 // The newest day is re-fetched after a minute so "games final" keeps up during the evening.
 async function loadDay(date) {
   const hit = dayCache.get(date);
-  if (hit && (date !== dailyDates()[0] || Date.now() - hit.at < 60e3)) return hit;
+  if (hit && (date !== dailyDates()[0] || Date.now() - hit.at < 25e3)) return hit;
   let day = null;
   try { const res = await fetch(`./api/daily?raw=1&date=${encodeURIComponent(date)}`); if (res.ok) day = await res.json(); } catch {}
   if (!day && dataset.daily && dataset.daily.date === date) day = dataset.daily;
   if (!day) throw new Error('No games stored for that date.');
-  const entry = { day, rows: rateDay(day, dataset.teams), at: Date.now() };
+  const rows = rateDay(day, dataset.teams);
+  // pct: season percentile (from the server); clock: where a game in progress stands.
+  const clock = new Map((day.slate || []).map(g => [`e${g.id}`, g.detail]));
+  for (const l of rows) { l.pct = day.pct ? day.pct[`${l.gameId}:${l.id}`] ?? null : null; if (l.live) l.clock = clock.get(l.gameId) || 'in progress'; }
+  const entry = { day, rows, at: Date.now() };
   dayCache.set(date, entry);
   return entry;
 }
@@ -158,6 +162,9 @@ function dailyHash() {
 }
 const statusText = st => (!st.known ? '' : !st.total ? 'no games scheduled' : st.complete ? `all ${st.total} game${st.total === 1 ? '' : 's'} final`
   : `${st.final} of ${st.total} games final${st.live ? `, ${st.live} in progress` : ''}`);
+const liveTag = l => (l.live ? `<span class="live">LIVE ${esc(l.clock)}</span> · ` : '');
+const pctText = l => (l.pct === null || l.pct === undefined ? '—' : `${l.pct}%`);
+let liveTimer = null;   // refreshes the list while games are being played
 function dailyList(entry) {
   const inConf = filterLines(entry.rows, ui.confs, ui.cg);
   inConf.forEach((l, i) => { l.crank = i + 1; });
@@ -170,17 +177,19 @@ function dailyTable(list) {
     <tr data-line="${esc(l.gameId)}:${esc(l.id)}">
       <td class="rk">${l.crank}</td>
       <td>${ovrChip(l.rating, l.tier)}</td>
-      <td class="who"><b>${esc(l.name)}</b><small>${esc(l.team)}${l.pos ? ' · ' + esc(l.pos) : ''} · ${esc(lineResult(l))}</small></td>
+      <td class="who"><b>${esc(l.name)}</b><small>${liveTag(l)}${esc(l.team)}${l.pos ? ' · ' + esc(l.pos) : ''} · ${esc(lineResult(l))}</small></td>
+      <td class="num hide-s">${pctText(l)}</td>
       <td class="num">${l.pts}</td><td class="num">${l.reb}</td><td class="num">${l.ast}</td>
       <td class="num hide-s">${fmt(l.min, 0)}</td><td class="num hide-s">${l.fgm}-${l.fga}</td><td class="num hide-s">${l.tpm}-${l.tpa}</td>
       <td class="num hide-s">${l.ftm}-${l.fta}</td><td class="num hide-s">${l.stl}</td><td class="num hide-s">${l.blk}</td><td class="num hide-s">${l.tov}</td>
     </tr>`).join('');
   return `<p class="count">${list.length.toLocaleString()} player lines from ${new Set(list.map(l => l.gameId)).size} games</p>
   <table class="tbl"><thead><tr><th>Rk</th><th title="Game rating, 20–99">Game</th><th>Player</th>
+    <th class="num hide-s" title="Share of his conference's performances this season (10+ minutes) that this one beats">Season %</th>
     <th class="num">PTS</th><th class="num">REB</th><th class="num">AST</th>
     <th class="num hide-s">MIN</th><th class="num hide-s">FG</th><th class="num hide-s">3P</th><th class="num hide-s">FT</th>
     <th class="num hide-s">STL</th><th class="num hide-s">BLK</th><th class="num hide-s">TO</th></tr></thead>
-  <tbody>${body || '<tr style="cursor:default"><td colspan="13">No lines yet for this selection.</td></tr>'}</tbody></table>
+  <tbody>${body || '<tr style="cursor:default"><td colspan="14">No lines yet for this selection.</td></tr>'}</tbody></table>
   ${list.length > ui.limit ? '<button class="btn more" data-act="more">Show 100 more</button>' : ''}`;
 }
 async function renderDaily(root) {
@@ -190,23 +199,23 @@ async function renderDaily(root) {
   let entry, soFar = null;
   try {
     if (!ui.dateChosen) {
-      // Default to the newest day whose games (for the chosen conferences) are all final.
+      // Default to the newest day once it has lines for the chosen conferences (games in progress
+      // count); before the first of them tips off, show the last day that was played.
       const latest = await loadDay(dates[0]);
       const st = dayStatus(latest.day, dataset.teams, ui.confs, ui.cg);
       ui.date = dates[0];
-      if (st.known && !st.complete && dates[1]) { ui.date = dates[1]; if (st.total) soFar = { date: dates[0], st }; }
+      const started = filterLines(latest.rows, ui.confs, ui.cg).length > 0;
+      if (st.known && !st.complete && !started && dates[1]) { ui.date = dates[1]; if (st.total) soFar = { date: dates[0], st }; }
     }
     entry = await loadDay(ui.date);
   } catch (err) { root.innerHTML = `<h1>Top performers</h1><p class="loading">${esc(err.message)}</p>`; return; }
   if (route().view !== 'daily') return;
   const date = ui.date, rel = relDay(date), confs = ui.confs;
   const st = dayStatus(entry.day, dataset.teams, confs, ui.cg);
-  const perConf = confs.length > 1 ? confs.map(c => { const s = dayStatus(entry.day, dataset.teams, [c], ui.cg); return `${esc(c)} ${s.final}/${s.total}`; }).join(' · ') : '';
-  const when = entry.day.updatedAt ? new Date(entry.day.updatedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '';
   root.innerHTML = `
     <h1>${rel ? `${rel}'s top performers` : 'Top performers'}${confs.length ? ' · ' + esc(confs.join(' / ')) : ''} · ${esc(prettyDate(date))}</h1>
     <p class="lede">Every box-score line from ${confs.length ? esc(confLabel(confs)) : 'Division I'}, ranked by Game rating: Game Score, measured against what that opponent, in that building, was expected to cost, on the same 20–99 scale. Tap a line for the arithmetic.</p>
-    ${soFar ? `<p class="status wait"><a href="#/daily?d=${soFar.date}${confs.length ? '&c=' + confs.map(encodeURIComponent).join(',') : ''}${ui.cg ? '&cg=1' : ''}">${esc(relDay(soFar.date) || prettyDate(soFar.date))} so far: ${esc(statusText(soFar.st))}</a> — showing the last finished day until then.</p>` : ''}
+    ${soFar ? `<p class="status wait"><a href="#/daily?d=${soFar.date}${confs.length ? '&c=' + confs.map(encodeURIComponent).join(',') : ''}${ui.cg ? '&cg=1' : ''}">${esc(relDay(soFar.date) || prettyDate(soFar.date))} so far: ${esc(statusText(soFar.st))}</a> — showing the last day played until the first of them starts.</p>` : ''}
     <div class="chips" id="chips" role="group" aria-label="Conferences">
       <button class="chip${confs.length ? '' : ' on'}" data-conf="">All</button>
       ${allConfs().map(c => `<button class="chip${confs.includes(c) ? ' on' : ''}" data-conf="${esc(c)}" aria-pressed="${confs.includes(c)}">${esc(c)}</button>`).join('')}
@@ -217,7 +226,7 @@ async function renderDaily(root) {
       <select id="grp" aria-label="Position"><option value="">All positions</option><option value="G"${ui.grp === 'G' ? ' selected' : ''}>Guards</option><option value="F"${ui.grp === 'F' ? ' selected' : ''}>Forwards / centers</option></select>
       <label class="chk"><input type="checkbox" id="cg"${ui.cg ? ' checked' : ''}> conference games only</label>
     </div>
-    ${st.known ? `<p class="status${st.complete ? ' done' : ' wait'}">${confs.length ? esc(confs.join(' / ')) : 'Division I'}: ${esc(statusText(st))}${perConf ? ` (${perConf})` : ''}${when ? ` · checked ${esc(when)}` : ''}${st.complete || !st.total ? '' : ' · ranking so far, more lines arrive as games finish'}</p>` : ''}
+    <div id="st"></div>
     <div class="row share">
       <button class="btn" data-act="link">Copy link to this view</button>
       <button class="btn" data-act="text">Copy top 10 as text</button>
@@ -225,7 +234,24 @@ async function renderDaily(root) {
     </div>
     <div id="list"></div>`;
   const list = () => dailyList(entry);
-  const draw = () => { $('#list', root).innerHTML = dailyTable(list()); };
+  const draw = () => {
+    $('#list', root).innerHTML = dailyTable(list());
+    const st = dayStatus(entry.day, dataset.teams, confs, ui.cg);
+    const perConf = confs.length > 1 ? confs.map(c => { const s = dayStatus(entry.day, dataset.teams, [c], ui.cg); return `${esc(c)} ${s.final}/${s.total}`; }).join(' · ') : '';
+    const when = entry.day.updatedAt ? new Date(entry.day.updatedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '';
+    $('#st', root).innerHTML = st.known ? `<p class="status${st.complete ? ' done' : ' wait'}">${confs.length ? esc(confs.join(' / ')) : 'Division I'}: ${esc(statusText(st))}${perConf ? ` (${perConf})` : ''}${when ? ` · updated ${esc(when)}` : ''}${st.complete || !st.total ? '' : st.live ? ' · <span class="live">LIVE</span> ratings move with each game, this list refreshes every minute' : ' · ranking so far'}</p>` : '';
+  };
+  // While this is the newest day and it is not finished, keep the list current.
+  clearInterval(liveTimer);
+  if (date === dates[0] && st.known && !st.complete) liveTimer = setInterval(async () => {
+    if (route().view !== 'daily' || ui.date !== date || !root.contains($('#st', root))) { clearInterval(liveTimer); return; }
+    if (document.hidden || !$('#sheet').hidden) return;
+    try {
+      const next = await loadDay(date);
+      if (next.day.updatedAt !== entry.day.updatedAt) { entry = next; draw(); }
+      if (dayStatus(entry.day, dataset.teams, confs, ui.cg).complete) clearInterval(liveTimer);
+    } catch {}
+  }, 30e3);
   const go = () => { history.replaceState(null, '', dailyHash()); ui.limit = 100; renderDaily(root); };
   draw();
   $('#chips', root).addEventListener('click', e => {
@@ -258,7 +284,8 @@ function openLine(l, date) {
     <div class="head">${ovrChip(l.rating, l.tier)}<div><h1>${esc(l.name)}</h1>
       <p>${esc(l.team)}${l.pos ? ' · ' + esc(l.pos) : ''} · ${esc(prettyDate(date))} · ${esc(lineResult(l))}</p>
       <p>${fmt(l.min, 0)} min · ${l.pts} pts · ${l.reb} reb · ${l.ast} ast · FG ${l.fgm}-${l.fga} · 3P ${l.tpm}-${l.tpa} · FT ${l.ftm}-${l.fta}</p>
-      <p>#${l.rank} of the night${l.starter ? ' · started' : ' · off the bench'}</p></div></div>
+      <p>#${l.rank} of the night${l.starter ? ' · started' : ' · off the bench'}${l.pct === null || l.pct === undefined ? '' : ` · better than ${l.pct}% of ${esc(l.conf)} performances this season`}</p>
+      ${l.live ? `<p><span class="live">LIVE ${esc(l.clock)}</span> · the game is still being played, so every number here will move.</p>` : ''}</div></div>
     <table class="receipt">
       <thead><tr><th>Box score</th><th>Count</th><th>Worth</th><th>Adds</th></tr></thead>
       <tbody>${lines}</tbody>
@@ -389,8 +416,17 @@ function openTeam(id) {
     <p class="note">Roster score is the minutes-weighted average of these players' adjusted scores. Tap a player for his math.</p>`;
   showSheet();
 }
-function showSheet() { $('#sheet').hidden = false; $('#sheetClose').focus(); }
-function hideSheet() { $('#sheet').hidden = true; }
+// Opening a receipt adds a history entry, so the Back button closes it instead of leaving the site.
+function showSheet() {
+  const sheet = $('#sheet');
+  if (sheet.hidden) history.pushState({ sheet: true }, '');
+  sheet.hidden = false; $('#sheetClose').focus();
+}
+function hideSheet() {
+  if ($('#sheet').hidden) return;
+  $('#sheet').hidden = true;
+  if (history.state && history.state.sheet) history.back();
+}
 
 // ---------- teams ----------
 function teamsTable() {
@@ -587,6 +623,7 @@ function render() {
   const r = route(); const root = $('#app');
   document.querySelectorAll('#nav a').forEach(a => a.classList.toggle('on', a.dataset.view === r.view));
   ui.limit = 100;
+  clearInterval(liveTimer);
   if (r.view === 'daily') renderDaily(root); else if (r.view === 'teams') renderTeams(root); else if (r.view === 'bracket') renderBracket(root);
   else if (r.view === 'formula') renderFormula(root); else renderPlayers(root);
 }
@@ -606,6 +643,9 @@ async function boot() {
   recompute();
   if (dataset.meta.demo) { const b = $('#banner'); b.hidden = false; b.textContent = 'DEMO DATA — synthetic players and teams. Real stats load once the data key is configured.'; }
   const when = dataset.meta.updatedAt ? new Date(dataset.meta.updatedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : '';
+  if (!dataset.meta.demo && dataset.meta.updatedAt && Date.now() - Date.parse(dataset.meta.updatedAt) > 36 * 3600e3) {
+    const b = $('#banner'); b.hidden = false; b.textContent = `Season ratings were last refreshed ${when}. The nightly update has not run since; it is being looked at.`;
+  }
   $('#stamp').textContent = `${dataset.meta.seasonLabel || ''} season · updated ${when} · data: ${dataset.meta.demo ? 'demo' : dataset.meta.source}`;
   $('#sheetClose').addEventListener('click', hideSheet);
   $('#sheet').addEventListener('click', e => {
@@ -613,6 +653,7 @@ async function boot() {
     const tr = e.target.closest('tr[data-player]'); if (tr) openPlayer(tr.dataset.player);
   });
   document.addEventListener('keydown', e => { if (e.key === 'Escape') hideSheet(); });
+  window.addEventListener('popstate', () => { $('#sheet').hidden = true; });
   window.addEventListener('hashchange', () => {
     const r = route();
     if (r.view === 'daily') { if (r.query !== undefined) readDailyQuery(r.query); else ui.dateChosen = false; }

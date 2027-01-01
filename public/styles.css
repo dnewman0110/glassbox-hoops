@@ -48,6 +48,10 @@ th.num{text-align:right}
 .chip.on{background:var(--ink);color:var(--bg);border-color:var(--ink)}
 .status{font:13px var(--mono);margin:8px 0;padding:8px 10px;border-left:4px solid var(--line);background:var(--card)}
 .status.done{border-left-color:var(--pos)}
+.live{font:700 11px var(--mono);letter-spacing:.06em;color:var(--accent);white-space:nowrap}
+.live::before{content:"";display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--accent);margin-right:4px;animation:livedot 1.6s ease-in-out infinite}
+@keyframes livedot{50%{opacity:.25}}
+@media (prefers-reduced-motion:reduce){.live::before{animation:none}}
 .status.wait{border-left-color:var(--accent)}
 .share{margin:8px 0 10px}
 #list{overflow-x:auto}
