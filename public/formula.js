@@ -8,7 +8,7 @@ export const COMPONENTS = [
   { key: 'def', label: 'Defense', unit: 'DRtg', weight: 18, lowerIsBetter: true,
     help: 'Points allowed per 100 possessions (Dean Oliver defensive rating). Lower is better, so the sign is flipped. Mostly a team number: about 80% of it is shared by everyone on the roster.' },
   { key: 'sos', label: 'Schedule strength', unit: 'SOS', weight: 12,
-    help: "His team's adjusted net rating minus its raw net rating: how much the schedule inflated or deflated the numbers." },
+    help: "The average adjusted net rating of the Division I opponents his team has played. Games against teams outside Division I are left out." },
   { key: 'ts', label: 'True shooting', unit: 'TS%', weight: 10,
     help: 'PTS / (2 × (FGA + 0.44 × FTA)).' },
   { key: 'ato', label: 'Playmaking', unit: 'AST/TO', weight: 8,
@@ -72,9 +72,14 @@ export function rawComponents(p, team, replacementORtg = DEFAULTS.replacementORt
 }
 
 // ---------- Game rating: one player, one game ----------
-// Game Score (John Hollinger's public box-score formula) plus a bonus or penalty for the
-// strength of the opponent, moved onto the same 20-99 scale with fixed constants, so a
-// number means the same thing on any night.
+// Game Score (John Hollinger's public box-score formula), measured against what the matchup
+// was expected to cost. A team is expected to lose (opponent's adjusted net rating x possessions
+// / 100) points of margin to that opponent, plus or minus home court. Five players share that
+// at any moment, so a player carries one fifth of it for the minutes he played: minutes / 200.
+// This is the Wins Above Bubble idea on one box-score line: the result against what an average
+// Division I player would be expected to do against the same opponent, in the same building,
+// in the same minutes. Nothing here is fitted; BACKTEST.md checks it against a season of lines.
+// Then onto the same 20-99 scale with fixed constants, so a number means the same thing on any night.
 export const GAME = {
   terms: [
     { key: 'pts', label: 'Points', w: 1 },
@@ -89,13 +94,15 @@ export const GAME = {
     { key: 'pf', label: 'Fouls', w: -0.4 },
     { key: 'tov', label: 'Turnovers', w: -1 },
   ],
-  oppWeight: 0.15,   // Game Score points per point of the opponent's adjusted net rating
-  nonD1Net: -30,     // net rating assumed for an opponent outside Division I
+  possessions: 70,   // a typical game; turns a net rating (points per 100 possessions) into points
+  homeEdge: 3,       // points home court is worth to the home team
+  nonD1Net: -50,     // net rating assumed for an opponent outside Division I
   scaleBase: 45,     // Game rating = scaleBase + scalePer × adjusted Game Score, limited to 20-99
   scalePer: 1.7,
 };
 
-// line: one box-score line { pts, fgm, fga, ftm, fta, orb, drb, ast, stl, blk, pf, tov }.
+// line: one box-score line { min, site, pts, fgm, fga, ftm, fta, orb, drb, ast, stl, blk, pf, tov };
+// site is 'h' (home), 'a' (away) or 'n' (neutral).
 // oppNet: the opponent's adjusted net rating, or null when the opponent is not Division I.
 export function gameRating(line, oppNet, G = GAME) {
   const count = k => (k === 'ftx' ? (num(line.fta) || 0) - (num(line.ftm) || 0) : num(line[k]) || 0);
@@ -103,10 +110,14 @@ export function gameRating(line, oppNet, G = GAME) {
   const gameScore = terms.reduce((a, t) => a + t.adds, 0);
   const d1Opp = num(oppNet) !== null;
   const net = d1Opp ? oppNet : G.nonD1Net;
-  const oppAdj = G.oppWeight * net;
+  const oppWorth = (net * G.possessions) / 100;                                  // team points the opponent is worth
+  const siteWorth = line.site === 'a' ? G.homeEdge : line.site === 'h' ? -G.homeEdge : 0;
+  const difficulty = oppWorth + siteWorth;                                        // team points the matchup is expected to cost
+  const share = (num(line.min) || 0) / 200;                                   // one of five players, for his minutes
+  const oppAdj = difficulty * share;
   const adjusted = gameScore + oppAdj;
   const rating = round1(clamp(G.scaleBase + G.scalePer * adjusted, 20, 99));
-  return { terms, gameScore, oppNet: net, d1Opp, oppAdj, adjusted, rating, tier: tierOf(rating) };
+  return { terms, gameScore, oppNet: net, d1Opp, oppWorth, siteWorth, difficulty, share, oppAdj, adjusted, rating, tier: tierOf(rating) };
 }
 
 // Every line from one day of games, rated and ranked. `daily` is { date, lines }.
@@ -229,4 +240,86 @@ export function computeRatings(dataset, settingsIn) {
 
   return { settings: S, weightSum: wSum, dist, distByPos, adjDist, poolSize: basis.length, players, teams,
     teamDist: { roster: rosterDist, net: netDist, blend: blendDist, resultsUsed: haveNet } };
+}
+
+// ---------- Bracket: who is in if the season ended today ----------
+// Built on Wins Above Bubble (WAB), the resume measure the selection committee now leans on.
+// For every Division I game a team has played, ask how often a bubble team would have won it
+// (same opponent, same building). A win adds 1 minus that chance; a loss subtracts the chance.
+// Beating a great team on the road is worth a lot, beating a weak team at home almost nothing,
+// and losing to a weak team at home costs nearly a full win. Margin of victory does not count.
+export const BRACKET = {
+  field: 68,
+  bubbleRank: 45,   // the "bubble team" is rated like the team ranked here by adjusted net rating
+  marginSd: 11,     // how much a game's final margin scatters around what the ratings expect, in points
+  firstFour: 4,     // the last 4 at-large teams and the last 4 automatic bids play in
+};
+
+// Standard normal curve: the share of outcomes below z.
+const normal = z => {
+  const t = 1 / (1 + 0.2316419 * Math.abs(z)), d = 0.3989423 * Math.exp((-z * z) / 2);
+  const p = d * t * (0.3193815 + t * (-0.3565638 + t * (1.781478 + t * (-1.821256 + t * 1.330274))));
+  return z > 0 ? 1 - p : p;
+};
+// Expected margin and win chance for a team with adjusted net `net` against `oppNet`.
+// site is the first team's: 'h', 'a' or 'n'. Uses the same 70 possessions and 3-point home edge as the Game rating.
+export function winChance(net, oppNet, site, G = GAME, B = BRACKET) {
+  const margin = ((net - oppNet) * G.possessions) / 100 + (site === 'h' ? G.homeEdge : site === 'a' ? -G.homeEdge : 0);
+  return { margin, p: normal(margin / B.marginSd) };
+}
+
+// dataset.games: one row per game between two Division I teams, [date, teamA, teamB, siteOfA, ptsA, ptsB, conferenceGame].
+// Returns null when there are no results to work from (for example the demo dataset).
+export function computeBracket(dataset, B = BRACKET, G = GAME) {
+  const rated = dataset.teams.filter(t => num(t.adjNet) !== null);
+  if (!dataset.games || !dataset.games.length || rated.length < B.field) return null;
+  const byNet = [...rated].sort((a, b) => b.adjNet - a.adjNet);
+  const bubble = byNet[Math.min(byNet.length, B.bubbleRank) - 1];
+  const rows = new Map(rated.map(t => [t.id, { id: t.id, name: t.name, conf: t.conf, wins: t.wins, losses: t.losses, adjNet: t.adjNet,
+    netRank: byNet.indexOf(t) + 1, wab: 0, d1Wins: 0, d1Losses: 0, confWins: 0, confLosses: 0, games: [] }]));
+  const flip = s => (s === 'h' ? 'a' : s === 'a' ? 'h' : 'n');
+  for (const [date, a, b, site, aPts, bPts, cg] of dataset.games) {
+    for (const [me, other, s, pts, oppPts] of [[a, b, site, aPts, bPts], [b, a, flip(site), bPts, aPts]]) {
+      const r = rows.get(me), o = rows.get(other);
+      if (!r || !o) continue;
+      const { margin, p } = winChance(bubble.adjNet, o.adjNet, s, G, B);
+      const won = pts > oppPts, adds = (won ? 1 : 0) - p;
+      r.wab += adds;
+      if (won) r.d1Wins++; else r.d1Losses++;
+      if (cg) { if (won) r.confWins++; else r.confLosses++; }
+      r.games.push({ date, oppId: other, opp: o.name, oppNet: o.adjNet, site: s, pts, oppPts, won, cg: !!cg, margin, p, adds });
+    }
+  }
+  const teams = [...rows.values()].sort((x, y) => y.wab - x.wab || y.adjNet - x.adjNet);
+  teams.forEach((t, i) => { t.rank = i + 1; t.bid = null; t.seed = null; t.playIn = false; t.games.sort((x, y) => (x.date < y.date ? -1 : 1)); });
+
+  // Automatic bids: in each conference, the team with the fewest conference losses; ties go to the better WAB.
+  // Before conference play that is simply the best resume; late in the season it is the leader in the loss column.
+  const leaders = new Map();
+  for (const t of teams) {   // teams are already in WAB order, so the first seen wins a tie
+    if (!t.conf) continue;
+    const cur = leaders.get(t.conf);
+    if (!cur || t.confLosses < cur.confLosses) leaders.set(t.conf, t);
+  }
+  for (const t of leaders.values()) t.bid = 'auto';
+  // At-large: the best remaining WAB until the field is full.
+  const atLargeSpots = B.field - leaders.size;
+  const others = teams.filter(t => !t.bid);
+  others.slice(0, atLargeSpots).forEach(t => { t.bid = 'at-large'; });
+  const field = teams.filter(t => t.bid);
+  const atLarge = field.filter(t => t.bid === 'at-large'), autos = field.filter(t => t.bid === 'auto');
+  for (const t of [...atLarge.slice(-B.firstFour), ...autos.slice(-B.firstFour)]) t.playIn = true;
+  // Seed lines: down the list in WAB order, four teams to a line; two play-in teams share one spot.
+  let slot = 0;
+  for (const t of field) { t.seed = Math.min(16, Math.floor(slot / 4) + 1); slot += t.playIn ? 0.5 : 1; }
+  const names = list => list.map(t => t.id);
+  const byConf = {};
+  for (const t of field) byConf[t.conf] = (byConf[t.conf] || 0) + 1;
+  return {
+    bubble: { team: bubble.name, adjNet: bubble.adjNet, rank: B.bubbleRank }, games: dataset.games.length,
+    autoBids: leaders.size, atLargeBids: atLargeSpots, teams, field,
+    lastFourByes: names(atLarge.slice(-2 * B.firstFour, -B.firstFour)), lastFourIn: names(atLarge.slice(-B.firstFour)),
+    firstFourOut: names(others.slice(atLargeSpots, atLargeSpots + 4)), nextFourOut: names(others.slice(atLargeSpots + 4, atLargeSpots + 8)),
+    byConf,
+  };
 }

@@ -10,6 +10,7 @@ const ALIASES = {
   northeast: 'nec', ohiovalley: 'ovc', coastal: 'caa', colonial: 'caa', midamerican: 'mac',
   atlanticsun: 'asun', ivyleague: 'ivy', patriotleague: 'patriot', horizonleague: 'horizon',
   summitleague: 'summit', unitedathletic: 'uac', pac12conference: 'pac12',
+  metro: 'maac', metroatlantic: 'maac', metroatlanticathletic: 'maac',   // the stats API calls the MAAC "Metro"; old links still work
 };
 // input: "a10,mwc,big east" or an array. Returns the matching conference names as the data spells them.
 export function resolveConfs(input, teams) {
@@ -29,6 +30,24 @@ export function dayStatus(day, teams, confs = [], confGamesOnly = false) {
     && (!want.size || want.has(conf.get(g.home.id)) || want.has(conf.get(g.away.id))));
   const final = games.filter(g => g.state === 'post').length, live = games.filter(g => g.state === 'in').length;
   return { known: true, total: games.length, final, live, complete: games.length > 0 && final === games.length, games };
+}
+
+// When each game was first seen final and first had box-score lines, so the delay between the two
+// is on record. `timing` is { [game id]: { final, lines } } (ISO times) and is updated in place.
+// Times are when a check noticed, so they are only as fine as the gap between checks.
+export function trackTiming(timing, slate, lines, teams, nowIso) {
+  const ours = new Set(teams.map(t => t.id));
+  const have = new Set(), vsOutsider = new Set();
+  for (const l of lines || []) { have.add(`${l.teamId}:${l.oppId}`); if (!ours.has(l.oppId)) vsOutsider.add(l.teamId); }
+  for (const g of slate || []) {
+    if (g.state !== 'post') continue;
+    const t = (timing[g.id] ||= { name: `${g.away.name} @ ${g.home.name}` });
+    if (!t.final) t.final = nowIso;
+    const h = g.home.id, a = g.away.id;
+    const hasLines = h !== null && a !== null ? have.has(`${h}:${a}`) || have.has(`${a}:${h}`) : vsOutsider.has(h !== null ? h : a);
+    if (hasLines && !t.lines) t.lines = nowIso;
+  }
+  return timing;
 }
 
 // Season percentile of a Game rating: the share of that conference's performances this

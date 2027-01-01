@@ -7,7 +7,7 @@ College basketball player and team ratings where the whole formula is public and
 - `src/worker.js` — Cloudflare Worker: serves the site, a JSON/CSV API, and a nightly refresh.
 - `src/ingest.js` — pulls raw stats from the CollegeBasketballData.com API. No rating math happens here.
 - `public/shared.js` — conference names, "are the games final" status and the paste-ready text, shared by the site and the Worker.
-- `test/` — `npm test` (24 tests: formula, hand-rebuildable ratings, game ratings, conferences and same-day status, ingest against API-shaped payloads).
+- `test/` — `npm test` (29 tests: formula, hand-rebuildable ratings, game ratings, conferences and same-day status, ingest against API-shaped payloads).
 - `backtest/` + [BACKTEST.md](BACKTEST.md) — the formula scored against two full seasons of real games.
 
 ## Run locally

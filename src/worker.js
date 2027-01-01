@@ -1,6 +1,6 @@
-import { computeRatings, rateDay, COMPONENTS, DEFAULTS, GAME } from '../public/formula.js';
-import { buildDist, confKey, confLabel, dayStatus, filterLines, lineResult, percentile, performersText, prettyDay, resolveConfs } from '../public/shared.js';
-import { ingest, fetchSlate, pullDay, gameDay } from './ingest.js';
+import { computeRatings, computeBracket, rateDay, BRACKET, COMPONENTS, DEFAULTS, GAME } from '../public/formula.js';
+import { buildDist, confKey, confLabel, dayStatus, filterLines, lineResult, percentile, performersText, prettyDay, resolveConfs, trackTiming } from '../public/shared.js';
+import { ingest, fetchSlate, pullDay, gameDay, scheduleStrength, buildResults } from './ingest.js';
 
 const KEY = 'dataset:current';
 const DAY_KEY = 'daily:', LIVE_KEY = 'live:', POS_KEY = 'positions', DIST_KEY = 'dist:season';
@@ -48,16 +48,24 @@ const storedDates = async env => (await env.DATA.list({ prefix: DAY_KEY })).keys
 
 // Season-to-date distribution of Game ratings per conference, for the percentile on each line.
 // Rebuilt from every stored game day of the current season whenever new lines arrive.
-async function rebuildDist(env, dataset) {
+// Every stored game day of the current season, oldest first.
+async function seasonDays(env, dataset) {
   const seasonStart = `${dataset.meta.season - 1}-10-01`;
   const dates = (await storedDates(env)).filter(d => d >= seasonStart).sort();
-  const lines = [];
+  const days = [];
   for (const d of dates) {
     const day = await env.DATA.get(DAY_KEY + d, 'json');
-    if (day && day.lines && day.lines.length) lines.push(...rateDay(day, dataset.teams));
+    if (day) days.push(day);
   }
+  return days;
+}
+
+async function rebuildDist(env, dataset, days) {
+  days = days || await seasonDays(env, dataset);
+  const lines = [];
+  for (const day of days) if (day.lines && day.lines.length) lines.push(...rateDay(day, dataset.teams));
   const conf = buildDist(lines);
-  const dist = { season: dataset.meta.season, updatedAt: new Date().toISOString(), days: dates.length,
+  const dist = { season: dataset.meta.season, updatedAt: new Date().toISOString(), days: days.length,
     sizes: Object.fromEntries(Object.entries(conf).map(([k, v]) => [k, v.length])), conf };
   await env.DATA.put(DIST_KEY, JSON.stringify(dist));
   return dist;
@@ -71,14 +79,17 @@ async function backfill(env, from, to) {
     const old = await env.DATA.get(DAY_KEY + d, 'json');
     const day = await pullDay({ apiKey: env.CBBD_API_KEY, day: d, teams: dataset.teams, players: dataset.players }); calls++;
     if (day.games && (!old || day.games >= old.games)) {
-      if (old && old.slate) { day.slate = old.slate; day.updatedAt = old.updatedAt; }
+      if (old && old.slate) { day.slate = old.slate; day.updatedAt = old.updatedAt; day.timing = old.timing; }
       await env.DATA.put(DAY_KEY + d, JSON.stringify(day), { expirationTtl: DAY_TTL }); stored++;
     }
   }
   dataset.meta.dailyDates = (await storedDates(env)).sort().reverse();
+  const days = await seasonDays(env, dataset);
+  dataset.meta.sos = scheduleStrength(dataset.teams, days);
+  dataset.games = buildResults(dataset.teams, days);
   await env.DATA.put(KEY, JSON.stringify(dataset));
-  const dist = await rebuildDist(env, dataset);
-  return { from, to, calls, storedDays: stored, dist: { days: dist.days, sizes: dist.sizes } };
+  const dist = await rebuildDist(env, dataset, days);
+  return { from, to, calls, storedDays: stored, sos: dataset.meta.sos, dist: { days: dist.days, sizes: dist.sizes } };
 }
 
 // The full nightly refresh: season stats, positions, and the last few game days.
@@ -90,7 +101,7 @@ async function refresh(env, days = 3) {
   // The schedule/status block (slate) comes from the live check, so keep it when re-storing a day.
   for (const d of dayList) {
     const old = await env.DATA.get(DAY_KEY + d.date, 'json');
-    if (old && old.slate) { d.slate = old.slate; d.updatedAt = old.updatedAt; }
+    if (old && old.slate) { d.slate = old.slate; d.updatedAt = old.updatedAt; d.timing = old.timing; }
     await env.DATA.put(DAY_KEY + d.date, JSON.stringify(d), { expirationTtl: DAY_TTL });
   }
   // The cache expires weekly so positions ESPN adds or corrects later are picked up.
@@ -101,9 +112,14 @@ async function refresh(env, days = 3) {
   if (!dataset.daily && dataset.meta.dailyDates.length) {
     dataset.daily = await env.DATA.get(DAY_KEY + dataset.meta.dailyDates[0], 'json');
   }
+  // Schedule strength comes from the season's stored games (Division I opponents only).
+  const season = await seasonDays(env, dataset);
+  dataset.meta.sos = scheduleStrength(dataset.teams, season);
+  dataset.games = buildResults(dataset.teams, season);   // every D-I result, for the bracket
   await env.DATA.put(KEY, JSON.stringify(dataset));
-  await rebuildDist(env, dataset); // opponent strength changes nightly, so re-rate the season
-  console.log(`refreshed: ${dataset.players.length} players, ${dataset.teams.length} teams, ${dayList.length} game days, ${dataset.meta.apiCalls} API calls`);
+  await rebuildDist(env, dataset, season); // opponent strength changes nightly, so re-rate the season
+  console.log(`refreshed: ${dataset.players.length} players, ${dataset.teams.length} teams, ${dayList.length} game days, ${dataset.meta.apiCalls} API calls, `
+    + `schedule strength for ${dataset.meta.sos.teams} teams from ${dataset.meta.sos.gamesStored} of ${dataset.meta.sos.gamesPlayed} team-games`);
   return dataset.meta;
 }
 
@@ -125,12 +141,15 @@ async function liveTick(env, now = new Date()) {
   if (!wantPull && sig === state.sig) return { date, finals, total: playing.length, changed: false };
 
   let day = (await env.DATA.get(DAY_KEY + date, 'json')) || { date, games: 0, lines: [] };
+  const timing = day.timing || {};
   if (wantPull) {
     const pulled = await pullDay({ apiKey: env.CBBD_API_KEY, day: date, teams: dataset.teams, players: dataset.players });
     if (pulled.games >= day.games) day = pulled;
     state.have = day.games; state.pulledAt = now.getTime(); state.pulls++; if (allDone) state.afterDone++;
   }
   day.slate = slate; day.updatedAt = now.toISOString();
+  // On record for every game: when it was first seen final and when its box score arrived.
+  day.timing = trackTiming(timing, slate, day.lines, dataset.teams, day.updatedAt);
   await env.DATA.put(DAY_KEY + date, JSON.stringify(day), { expirationTtl: DAY_TTL });
   if (wantPull && day.lines.length) {
     // Keep the copy that ships with the dataset pointing at the newest day.
@@ -142,7 +161,8 @@ async function liveTick(env, now = new Date()) {
   }
   state.sig = sig;
   await env.DATA.put(LIVE_KEY + date, JSON.stringify(state), { expirationTtl: LIVE_TTL });
-  console.log(`live ${date}: ${finals}/${playing.length} final, lines for ${day.games} games, pulled=${wantPull} (${state.pulls} today)`);
+  const waiting = Object.values(day.timing).filter(t => !t.lines).map(t => t.name);
+  console.log(`live ${date}: ${finals}/${playing.length} final, lines for ${day.games} games, pulled=${wantPull} (${state.pulls} today)${waiting.length ? `, final but no box score yet: ${waiting.join('; ')}` : ''}`);
   return { date, finals, total: playing.length, linesForGames: day.games, pulled: wantPull, pullsToday: state.pulls };
 }
 
@@ -181,6 +201,28 @@ async function dailyRatings(env, request, url) {
     percentile: distOk ? { definition: 'share of the conference\'s Game ratings this season (10+ minutes) that this line beats',
       updatedAt: dist.updatedAt, days: dist.days, pool: Object.fromEntries(confs.length ? confs.map(c => [c, dist.sizes[c] || 0]) : Object.entries(dist.sizes)) } : null,
     lines: lines.slice(0, limit) }, fresh);
+}
+
+// How long box scores took on one game day: /api/timing?date=YYYY-MM-DD (default: the newest day).
+// "final" is when a 20-minute check first saw the game finished, "lines" when its box score was in.
+async function timingReport(env, request, url) {
+  const dataset = JSON.parse(await loadDataset(env, request));
+  const date = url.searchParams.get('date');
+  const day = date && !isDate(date) ? null : await loadDay(env, dataset, date);
+  if (!day) return json({ error: 'no games stored for that date' }, { status: 404 });
+  const conf = new Map(dataset.teams.map(t => [t.id, t.conf]));
+  const slate = new Map((day.slate || []).map(g => [g.id, g]));
+  const games = Object.entries(day.timing || {}).map(([id, t]) => {
+    const g = slate.get(id);
+    return { game: t.name, conferences: g ? [...new Set([conf.get(g.home.id), conf.get(g.away.id)].filter(Boolean))] : [],
+      final: t.final, lines: t.lines || null, waitMinutes: t.lines ? Math.round((Date.parse(t.lines) - Date.parse(t.final)) / 60e3) : null };
+  }).sort((a, b) => (a.final < b.final ? -1 : 1));
+  const waits = games.map(g => g.waitMinutes).filter(v => v !== null).sort((a, b) => a - b);
+  const live = await env.DATA.get(LIVE_KEY + day.date, 'json');
+  return json({ date: day.date, note: 'Times are when a 20-minute check noticed, so a wait of 0 means the box score was already there at the check that first saw the final.',
+    status: dayStatus(day, dataset.teams), boxScorePulls: live ? live.pulls : null,
+    waitMinutes: waits.length ? { median: waits[waits.length >> 1], longest: waits.at(-1), games: waits.length } : null,
+    stillWaiting: games.filter(g => !g.lines).map(g => g.game), games }, { headers: { 'cache-control': 'public, max-age=60' } });
 }
 
 // Atom feed of finished days: /feed/a10.xml, /feed/a10+mwc+big-east.xml, /feed/all.xml.
@@ -224,6 +266,20 @@ export default {
       if (url.pathname === '/api/dataset') return json(await loadDataset(env, request));
       if (url.pathname === '/api/formula') return json({ components: COMPONENTS, defaults: DEFAULTS, game: GAME, source: '/formula.js' });
       if (url.pathname === '/api/daily') return await dailyRatings(env, request, url);
+      if (url.pathname === '/api/timing') return await timingReport(env, request, url);
+      if (url.pathname === '/api/bracket') {   // ?team=<id> adds that team's game-by-game WAB
+        const dataset = JSON.parse(await loadDataset(env, request));
+        const b = computeBracket(dataset);
+        if (!b) return json({ error: 'no game results stored yet' }, { status: 404 });
+        const want = url.searchParams.get('team');
+        const slim = t => ({ rank: t.rank, id: t.id, team: t.name, conf: t.conf, wins: t.wins, losses: t.losses, wab: Math.round(t.wab * 100) / 100,
+          adjNet: t.adjNet, netRank: t.netRank, confRecord: `${t.confWins}-${t.confLosses}`, bid: t.bid, seed: t.seed, playIn: t.playIn,
+          ...(want && String(t.id) === want ? { games: t.games } : {}) });
+        const name = id => b.teams.find(t => t.id === id).name;
+        return json({ through: dataset.meta.updatedAt, settings: BRACKET, bubble: b.bubble, games: b.games, autoBids: b.autoBids, atLargeBids: b.atLargeBids,
+          lastFourByes: b.lastFourByes.map(name), lastFourIn: b.lastFourIn.map(name), firstFourOut: b.firstFourOut.map(name), nextFourOut: b.nextFourOut.map(name),
+          bidsByConference: b.byConf, field: b.field.map(slim), teams: b.teams.map(slim) });
+      }
       if (url.pathname.startsWith('/feed/')) return await feed(env, request, url);
       if (url.pathname === '/api/ratings' || url.pathname === '/api/ratings.csv') {
         const dataset = JSON.parse(await loadDataset(env, request));

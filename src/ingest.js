@@ -44,6 +44,10 @@ export function normalizePlayer(s) {
   };
 }
 
+// Conference names the stats API spells in a way nobody uses.
+const CONF_NAMES = { Metro: 'MAAC' };
+const confName = c => CONF_NAMES[c] || c || '';
+
 export function buildTeams(teamInfo, teamStats, adjusted) {
   const stats = new Map(teamStats.map(t => [t.teamId, t]));
   const adj = new Map(adjusted.map(t => [t.teamId, t]));
@@ -51,21 +55,57 @@ export function buildTeams(teamInfo, teamStats, adjusted) {
   const info = new Map(teamInfo.map(t => [t.id, t]));
   return [...ids].map(id => {
     const s = stats.get(id), a = adj.get(id), i = info.get(id);
-    const rawO = s && s.teamStats ? n(s.teamStats.rating) : null;
-    const rawD = s && s.opponentStats ? n(s.opponentStats.rating) : null;
-    const rawNet = rawO !== null && rawD !== null ? rawO - rawD : null;
     const adjNet = a ? n(a.netRating) : null;
     return {
       id, espn: i && i.sourceId ? String(i.sourceId) : null,
       name: (i && i.school) || (s && s.team) || (a && a.team) || String(id),
-      conf: (s && s.conference) || (a && a.conference) || (i && i.conference) || '',
+      conf: confName((s && s.conference) || (a && a.conference) || (i && i.conference)),
       color: i && i.primaryColor ? `#${String(i.primaryColor).replace('#', '')}` : null,
       games: s ? n(s.games) || 0 : 0, wins: s ? n(s.wins) : null, losses: s ? n(s.losses) : null,
       adjO: a ? r1(n(a.offensiveRating)) : null, adjD: a ? r1(n(a.defensiveRating)) : null, adjNet: r1(adjNet),
-      // Schedule strength: what opponent adjustment did to the team's net rating.
-      sos: adjNet !== null && rawNet !== null ? r1(adjNet - rawNet) : null,
+      sos: null,   // filled by scheduleStrength() from the games actually played
     };
   });
+}
+
+// Schedule strength: the average adjusted net rating of the Division I opponents a team has
+// played, one entry per game. Games against teams outside Division I are left out: the stats
+// API's own raw net rating counts them, which made a schedule look weaker for every non-D-I
+// blowout on it (see BACKTEST.md). `days` are stored game days ({ lines }); a team with no
+// Division I game in them keeps sos = null, which the formula treats as average.
+export function scheduleStrength(teams, days) {
+  const net = new Map(teams.map(t => [t.id, n(t.adjNet)]));
+  const seen = new Set(), sum = new Map(), count = new Map();
+  let games = 0;
+  for (const day of days || []) for (const l of (day && day.lines) || []) {
+    const k = `${l.gameId}:${l.teamId}`;
+    if (seen.has(k)) continue;
+    seen.add(k); games++;
+    const opp = net.get(l.oppId);
+    if (opp === null || opp === undefined) continue;
+    sum.set(l.teamId, (sum.get(l.teamId) || 0) + opp); count.set(l.teamId, (count.get(l.teamId) || 0) + 1);
+  }
+  let rated = 0;
+  for (const t of teams) {
+    const c = count.get(t.id) || 0;
+    t.sos = c ? r1(sum.get(t.id) / c) : null;
+    if (c) rated++;
+  }
+  // gamesStored vs gamesPlayed shows at a glance whether any game day is missing from storage.
+  return { teams: rated, gamesStored: games, gamesPlayed: teams.reduce((a, t) => a + (t.games || 0), 0) };
+}
+
+// Every game between two Division I teams, once: [date, teamA, teamB, siteOfA, ptsA, ptsB, conferenceGame].
+// Built from the stored game days; this is what the bracket's Wins Above Bubble is computed from.
+export function buildResults(teams, days) {
+  const ours = new Set(teams.map(t => t.id)), seen = new Set(), out = [];
+  for (const day of days || []) for (const l of (day && day.lines) || []) {
+    if (seen.has(l.gameId) || !ours.has(l.teamId) || !ours.has(l.oppId)) continue;
+    if (n(l.teamPts) === null || n(l.oppPts) === null || l.teamPts === l.oppPts) continue;
+    seen.add(l.gameId);
+    out.push([day.date, l.teamId, l.oppId, l.site, l.teamPts, l.oppPts, l.cg ? 1 : 0]);
+  }
+  return out.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
 }
 
 // Fill positions the stats API left blank (mostly players new to their team this season) from

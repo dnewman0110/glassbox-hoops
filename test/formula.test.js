@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { computeRatings, COMPONENTS, DEFAULTS, GAME, gameRating, rateDay, rawComponents } from '../public/formula.js';
-import { normalizePlayer, buildTeams, buildDays, fetchSlate, fillPositions, gameDay, ingest, currentSeason } from '../src/ingest.js';
-import { confKey, dayStatus, filterLines, performersText, resolveConfs } from '../public/shared.js';
+import { computeRatings, computeBracket, winChance, BRACKET, COMPONENTS, DEFAULTS, GAME, gameRating, rateDay, rawComponents } from '../public/formula.js';
+import { normalizePlayer, buildTeams, buildDays, fetchSlate, fillPositions, gameDay, ingest, currentSeason, scheduleStrength, buildResults } from '../src/ingest.js';
+import { confKey, dayStatus, filterLines, performersText, resolveConfs, trackTiming } from '../public/shared.js';
 
 const demo = JSON.parse(readFileSync(new URL('../public/demo-dataset.json', import.meta.url)));
 
@@ -87,12 +87,35 @@ test('normalizePlayer maps API fields and converts TS% to a fraction', () => {
   assert.ok(Math.abs(normalizePlayer({ ...apiPlayer(1, 1), trueShootingPct: 0.564 }).ts - 0.564) < 1e-9);
 });
 
-test('buildTeams derives schedule strength as adjusted minus raw net rating', () => {
+test('buildTeams maps the API team fields; schedule strength is left for scheduleStrength', () => {
   const [t] = buildTeams(
     [{ id: 3, school: 'Alpha', primaryColor: '112233' }],
     [{ teamId: 3, team: 'Alpha', conference: 'X', games: 12, wins: 9, losses: 3, teamStats: { rating: 112 }, opponentStats: { rating: 100 } }],
     [{ teamId: 3, team: 'Alpha', conference: 'X', offensiveRating: 115, defensiveRating: 98, netRating: 17 }]);
-  assert.deepEqual([t.name, t.games, t.adjNet, t.sos, t.color], ['Alpha', 12, 17, 5, '#112233']);
+  assert.deepEqual([t.name, t.games, t.adjNet, t.sos, t.color], ['Alpha', 12, 17, null, '#112233']);
+});
+
+test('the stats API\'s "Metro" is shown as the MAAC, and old links to it still resolve', () => {
+  const [t] = buildTeams([{ id: 5, school: 'Siena' }], [{ teamId: 5, team: 'Siena', conference: 'Metro', games: 1 }], []);
+  assert.equal(t.conf, 'MAAC');
+  assert.deepEqual(resolveConfs('metro+maac+Metro Atlantic', [t]), ['MAAC']);
+});
+
+test('schedule strength: average adjusted net of Division I opponents, one entry per game, non-D-I games left out', () => {
+  const teams = [{ id: 1, games: 4, adjNet: 10 }, { id: 2, games: 2, adjNet: 20 }, { id: 3, games: 2, adjNet: -8 }, { id: 4, games: 0, adjNet: 0 }];
+  const l = (gameId, teamId, oppId) => ({ gameId, teamId, oppId });
+  const days = [
+    { lines: [l(50, 1, 2), l(50, 1, 2), l(50, 2, 1), l(51, 3, 999)] },          // two lines from one game count once; 999 is not Division I
+    { lines: [l(52, 1, 3), l(52, 3, 1), l(53, 1, 999), l(54, 1, 2), l(54, 2, 1)] },
+  ];
+  const cover = scheduleStrength(teams, days);
+  // Team 1 played 20, -8, 20 and a non-D-I team: (20 - 8 + 20) / 3, not dragged down by the fourth game.
+  assert.deepEqual(teams.map(t => t.sos), [10.7, 10, 10, null]);
+  assert.deepEqual(cover, { teams: 3, gamesStored: 8, gamesPlayed: 8 });
+  // No stored games at all: everything stays null, which computeRatings scores as average (z = 0).
+  const bare = [{ id: 1, games: 3, adjNet: 5, sos: 4 }];
+  scheduleStrength(bare, []);
+  assert.equal(bare[0].sos, null);
 });
 
 test('ingest: sends the bearer key, falls back to per-conference pulls when capped', async () => {
@@ -184,17 +207,26 @@ const boxLine = (o = {}) => ({ athleteId: 1, athleteSourceId: '9001', name: 'A G
   turnovers: 2, fouls: 3, assists: 5, steals: 1, blocks: 1, fieldGoals: { made: 7, attempted: 15 }, threePointFieldGoals: { made: 2, attempted: 6 },
   freeThrows: { made: 4, attempted: 5 }, rebounds: { offensive: 1, defensive: 4, total: 5 }, ...o });
 
-test('game rating: Game Score is the published sum, opponent strength shifts it, scale is fixed', () => {
-  const line = { pts: 20, fgm: 7, fga: 15, ftm: 4, fta: 5, orb: 1, drb: 4, ast: 5, stl: 1, blk: 1, pf: 3, tov: 2 };
+test('game rating: Game Score is the published sum, the matchup shifts it by his share, scale is fixed', () => {
+  const line = { min: 30, site: 'n', pts: 20, fgm: 7, fga: 15, ftm: 4, fta: 5, orb: 1, drb: 4, ast: 5, stl: 1, blk: 1, pf: 3, tov: 2 };
   const r = gameRating(line, 10);
   // 20 + 0.4*7 - 0.7*15 - 0.4*1 + 0.7*1 + 0.3*4 + 0.7*5 + 1 + 0.7*1 - 0.4*3 - 2 = 15.8
   assert.ok(Math.abs(r.gameScore - 15.8) < 1e-9, String(r.gameScore));
   assert.ok(Math.abs(r.terms.reduce((a, t) => a + t.adds, 0) - r.gameScore) < 1e-9);
-  assert.ok(Math.abs(r.adjusted - (15.8 + GAME.oppWeight * 10)) < 1e-9);
+  // Opponent +10 over 70 possessions is 7 points to a team; 30 of 200 player-minutes is 15% of it.
+  assert.ok(Math.abs(r.difficulty - 7) < 1e-9 && Math.abs(r.share - 0.15) < 1e-9);
+  assert.ok(Math.abs(r.adjusted - (15.8 + 7 * 0.15)) < 1e-9);
+  // Home court: 3 points harder on the road, 3 easier at home.
+  assert.ok(Math.abs(gameRating({ ...line, site: 'a' }, 10).oppAdj - 10 * 0.15) < 1e-9);
+  assert.ok(Math.abs(gameRating({ ...line, site: 'h' }, 10).oppAdj - 4 * 0.15) < 1e-9);
+  // Minutes: a 10-minute reserve carries a third of what a 30-minute player does; an average opponent on a neutral floor moves nothing.
+  assert.ok(Math.abs(gameRating({ ...line, min: 10 }, 10).oppAdj - 7 * 0.05) < 1e-9);
+  assert.equal(gameRating(line, 0).oppAdj, 0);
   assert.equal(r.rating, Math.round((GAME.scaleBase + GAME.scalePer * r.adjusted) * 10) / 10);
   assert.ok(gameRating(line, 25).rating > r.rating && gameRating(line, -15).rating < r.rating);
   const nonD1 = gameRating(line, null);
   assert.equal(nonD1.d1Opp, false); assert.equal(nonD1.oppNet, GAME.nonD1Net);
+  assert.ok(Math.abs(nonD1.oppAdj - (GAME.nonD1Net * 0.7) * 0.15) < 1e-9);
   assert.equal(gameRating({ ...line, pts: 80 }, 30).rating, 99);
   assert.equal(gameRating({ fga: 30, tov: 12, pf: 5 }, -30).rating, 20);
 });
@@ -292,6 +324,68 @@ test('fetchSlate maps the ESPN scoreboard to our teams and statuses, without the
   assert.deepEqual(pick(dayStatus(day, confTeams, ['A-10', 'Big East'])), [2, 1, 0, false]);
   assert.deepEqual(pick(dayStatus(day, confTeams, ['Mountain West'], true)), [0, 0, 0, false]);   // its only game is non-conference
   assert.equal(dayStatus({ date: 'x', games: 7 }, confTeams, ['A-10']).complete, true);  // days stored before live status existed
+});
+
+test('win chance: even teams on a neutral floor are 50/50; home court and rating move it the right way', () => {
+  assert.ok(Math.abs(winChance(5, 5, 'n').p - 0.5) < 1e-6);
+  assert.ok(Math.abs(winChance(5, 5, 'h').margin - GAME.homeEdge) < 1e-9);
+  assert.ok(Math.abs(winChance(5, 5, 'h').p + winChance(5, 5, 'a').p - 1) < 1e-6);
+  // 10 points of net rating is 7 points over 70 possessions; 7 / 11 SDs is about a 74% chance.
+  const w = winChance(15, 5, 'n');
+  assert.ok(Math.abs(w.margin - 7) < 1e-9 && Math.abs(w.p - 0.7377) < 0.002, String(w.p));
+});
+
+test('buildResults: one row per Division I game, non-D-I opponents and unscored games left out', () => {
+  const l = (gameId, teamId, oppId, teamPts, oppPts, site = 'h', cg = false) => ({ gameId, teamId, oppId, teamPts, oppPts, site, cg });
+  const days = [{ date: '2026-11-05', lines: [l(2, 1, 999, 90, 50), l(3, 2, 1, 70, 75, 'a', true), l(3, 1, 2, 75, 70, 'h', true)] },
+    { date: '2026-11-04', lines: [l(1, 1, 2, 80, 70), l(1, 1, 2, 80, 70), l(1, 2, 1, 70, 80, 'a'), l(4, 1, 2, 60, null)] }];
+  assert.deepEqual(buildResults([{ id: 1 }, { id: 2 }], days), [['2026-11-04', 1, 2, 'h', 80, 70, 0], ['2026-11-05', 2, 1, 'a', 70, 75, 1]]);
+});
+
+test('bracket: WAB can be rebuilt by hand, conference leaders get automatic bids, the rest go by WAB', () => {
+  // 80 teams in 8 conferences of 10; team k has adjusted net 41 - k, so team 1 is best.
+  const teams = Array.from({ length: 80 }, (_, i) => ({ id: i + 1, name: `T${i + 1}`, conf: `C${i % 8}`, adjNet: 40 - i, wins: 0, losses: 0 }));
+  const games = [];
+  // Everyone beats the team 8 places below (same conference) at home; team 80 upsets team 1 on the road, out of conference.
+  for (let i = 1; i <= 72; i++) games.push(['2026-12-01', i, i + 8, 'h', 80, 70, 1]);
+  games.push(['2026-12-02', 80, 1, 'a', 75, 70, 0]);
+  const b = computeBracket({ teams, games });
+  assert.equal(b.bubble.team, `T${BRACKET.bubbleRank}`);
+  assert.equal(b.field.length, 68); assert.equal(b.autoBids, 8); assert.equal(b.atLargeBids, 60);
+  // Team 80: one road win over the best team. A bubble team (net -4) at team 1 (net 40): margin -44 x 0.7 - 3.
+  const t80 = b.teams.find(t => t.id === 80), g = t80.games.find(x => x.oppId === 1), lost = t80.games.find(x => x.oppId === 72);
+  const p = winChance(41 - 45, 41 - 1, 'a').p, pLost = winChance(41 - 45, 41 - 72, 'a').p;
+  assert.ok(Math.abs(g.p - p) < 1e-12 && g.adds > 0.99 && g.won && !lost.won);
+  // ...and it lost at team 72, a game a bubble team usually wins even on the road: WAB = (1 - p) - pLost.
+  assert.ok(Math.abs(t80.wab - ((1 - p) - pLost)) < 1e-12);
+  // Team 1 lost at home to the worst team: almost a full win below the bubble. It was not a conference game, so team 1
+  // still has no conference loss and keeps its automatic bid; teams 1-8 are the only ones unbeaten in their conferences.
+  const t1 = b.teams.find(t => t.id === 1);
+  assert.ok(Math.abs(t1.wab - t1.games.reduce((a, x) => a + x.adds, 0)) < 1e-12 && t1.games.length === 2);
+  assert.equal(b.teams.reduce((a, t) => a + t.d1Wins, 0), games.length);
+  // One automatic bid per conference, and every at-large team has a better WAB than every team left out.
+  assert.equal(new Set(b.field.filter(t => t.bid === 'auto').map(t => t.conf)).size, 8);
+  assert.deepEqual(b.field.filter(t => t.bid === 'auto').map(t => t.id).sort((x, y) => x - y), [1, 2, 3, 4, 5, 6, 7, 8]);
+  const worstIn = Math.min(...b.field.filter(t => t.bid === 'at-large').map(t => t.wab));
+  assert.ok(b.teams.filter(t => !t.bid).every(t => t.wab <= worstIn));
+  // Seed lines: 4 teams on lines 1-10, 68 teams in all, 8 of them in the First Four.
+  assert.equal(b.field.filter(t => t.seed === 1).length, 4); assert.equal(b.field[0].seed, 1); assert.equal(b.field.at(-1).seed, 16);
+  assert.equal(b.field.filter(t => t.playIn).length, 8);
+  assert.equal(b.firstFourOut.length, 4); assert.ok(!b.field.some(t => b.firstFourOut.includes(t.id)));
+  assert.equal(computeBracket({ teams, games: [] }), null);
+});
+
+test('timing: records when a game was first seen final and when its box score arrived', () => {
+  const g = (id, state, home, away) => ({ id, state, home: { id: home, name: `H${id}` }, away: { id: away, name: `A${id}` } });
+  const slate = [g('e1', 'post', 1, 2), g('e2', 'post', 3, null), g('e3', 'in', 4, 5)];
+  const timing = trackTiming({}, slate, [], confTeams, '2027-01-01T21:00:00Z');
+  assert.deepEqual(Object.keys(timing), ['e1', 'e2']);                               // the game in progress is not tracked yet
+  assert.equal(timing.e1.final, '2027-01-01T21:00:00Z'); assert.equal(timing.e1.lines, undefined);
+  // Next check: lines for game 1 (either side will do) and for team 3 against a school we do not carry.
+  trackTiming(timing, slate, [{ teamId: 2, oppId: 1 }, { teamId: 3, oppId: 999 }], confTeams, '2027-01-01T21:40:00Z');
+  assert.deepEqual([timing.e1.final, timing.e1.lines, timing.e2.lines], ['2027-01-01T21:00:00Z', '2027-01-01T21:40:00Z', '2027-01-01T21:40:00Z']);
+  trackTiming(timing, slate, [{ teamId: 2, oppId: 1 }], confTeams, '2027-01-01T22:00:00Z');
+  assert.equal(timing.e1.lines, '2027-01-01T21:40:00Z');                             // first sighting is kept
 });
 
 test('conference filter and the paste-ready text', () => {

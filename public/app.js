@@ -1,4 +1,4 @@
-import { COMPONENTS, DEFAULTS, GAME, computeRatings, mergeSettings, rateDay } from './formula.js';
+import { BRACKET, COMPONENTS, DEFAULTS, GAME, computeBracket, computeRatings, mergeSettings, rateDay } from './formula.js';
 import { confKey, confLabel, dayStatus, filterLines, lineResult, performersText, resolveConfs } from './shared.js';
 
 const $ = (sel, el = document) => el.querySelector(sel);
@@ -40,7 +40,7 @@ function route() {
   const [path, query] = location.hash.replace(/^#\/?/, '').split('?');
   const [view, id] = path.split('/');
   const home = dataset && dataset.daily ? 'daily' : 'players';
-  return { view: ['daily', 'players', 'teams', 'formula'].includes(view) ? view : home, id, query };
+  return { view: ['daily', 'players', 'teams', 'bracket', 'formula'].includes(view) ? view : home, id, query };
 }
 function setHash(view) {
   const q = encodeSettings(settings);
@@ -205,7 +205,7 @@ async function renderDaily(root) {
   const when = entry.day.updatedAt ? new Date(entry.day.updatedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '';
   root.innerHTML = `
     <h1>${rel ? `${rel}'s top performers` : 'Top performers'}${confs.length ? ' · ' + esc(confs.join(' / ')) : ''} · ${esc(prettyDate(date))}</h1>
-    <p class="lede">Every box-score line from ${confs.length ? esc(confLabel(confs)) : 'Division I'}, ranked by Game rating: Game Score plus an adjustment for how good the opponent is, on the same 20–99 scale. Tap a line for the arithmetic.</p>
+    <p class="lede">Every box-score line from ${confs.length ? esc(confLabel(confs)) : 'Division I'}, ranked by Game rating: Game Score, measured against what that opponent, in that building, was expected to cost, on the same 20–99 scale. Tap a line for the arithmetic.</p>
     ${soFar ? `<p class="status wait"><a href="#/daily?d=${soFar.date}${confs.length ? '&c=' + confs.map(encodeURIComponent).join(',') : ''}${ui.cg ? '&cg=1' : ''}">${esc(relDay(soFar.date) || prettyDate(soFar.date))} so far: ${esc(statusText(soFar.st))}</a> — showing the last finished day until then.</p>` : ''}
     <div class="chips" id="chips" role="group" aria-label="Conferences">
       <button class="chip${confs.length ? '' : ' on'}" data-conf="">All</button>
@@ -264,13 +264,13 @@ function openLine(l, date) {
       <tbody>${lines}</tbody>
       <tfoot>
         <tr><td colspan="3">Game Score (sum of “Adds”)</td><td>${signed(l.gameScore, 1)}</td></tr>
-        <tr><td colspan="3">Opponent: ${esc(l.opp)}, ${l.d1Opp ? `adjusted net ${signed(l.oppNet, 1)}` : `not Division I, counted as ${signed(l.oppNet, 1)}`} × ${GAME.oppWeight}</td><td>${signed(l.oppAdj, 1)}</td></tr>
+        <tr><td colspan="3">Matchup: ${esc(l.opp)} ${l.d1Opp ? `(adjusted net ${signed(l.oppNet, 1)})` : `(not Division I, counted as ${signed(l.oppNet, 1)})`} is worth ${signed(l.oppWorth, 1)} points to a team${l.siteWorth ? `, ${l.siteWorth > 0 ? 'on the road' : 'at home'} ${signed(l.siteWorth, 1)}` : ', neutral floor'}: ${signed(l.difficulty, 1)} × his share (${fmt(l.min, 0)} min ÷ 200)</td><td>${signed(l.oppAdj, 1)}</td></tr>
         <tr><td colspan="3">Adjusted Game Score</td><td>${signed(l.adjusted, 1)}</td></tr>
         <tr class="total"><td colspan="3">Game rating = ${GAME.scaleBase} + ${GAME.scalePer} × adjusted</td><td>${fmt(l.rating)}</td></tr>
       </tfoot>
     </table>
     ${season ? `<table class="receipt"><tbody><tr data-player="${esc(season.id)}" style="cursor:pointer"><td>Season OVR — tap for his season math</td><td>#${season.rank}</td><td>${fmt(season.ovr)}</td></tr></tbody></table>` : ''}
-    <p class="note">Game Score is John Hollinger's box-score formula; every term is shown above. The opponent line adds ${GAME.oppWeight} per point of the opponent's adjusted net rating, so the same line counts for more against a better team. Game rating is limited to 20–99. One game does not change a season OVR by much; that number uses the whole season.</p>`;
+    <p class="note">Game Score is John Hollinger's box-score formula; every term is shown above. The matchup line is what an average team would be expected to lose to that opponent over ${GAME.possessions} possessions, plus or minus ${GAME.homeEdge} points for home court; he is credited one fifth of it for the minutes he played, so the same line counts for more against a better team or on the road. Game rating is limited to 20–99. One game does not change a season OVR by much; that number uses the whole season.</p>`;
   showSheet();
 }
 
@@ -459,14 +459,26 @@ function renderFormula(root, keepPanel) {
       <li><b>Teams.</b> Roster score is the minutes-weighted average “adjusted” score of the top ${S.teamTopN} players by minutes. Results is the team's opponent-adjusted net rating. Both become z-scores across D-I:
         <span class="eq">team blend = ${S.teamRoster}% × roster z + ${100 - S.teamRoster}% × results z &nbsp;→&nbsp; OVR = ${S.scaleMean} + ${S.scaleSd} × Z</span></li>
     </ol>
+    <h2>Bracket (Wins Above Bubble)</h2>
+    <p class="lede">The bracket page answers one question: if the season ended today, who is in? It uses results only, never the player ratings above.</p>
+    <ol class="steps">
+      <li><b>Pick the bubble team.</b> A team rated like the one ranked ${BRACKET.bubbleRank}th by adjusted net rating.</li>
+      <li><b>For every game, ask how often the bubble team would have won it.</b>
+        <span class="eq">expected margin = (bubble net − opponent net) × ${GAME.possessions} ÷ 100, + ${GAME.homeEdge} at home, − ${GAME.homeEdge} on the road</span>
+        <span class="eq">bubble win chance = normal curve of (expected margin ÷ ${BRACKET.marginSd})</span></li>
+      <li><b>Wins Above Bubble.</b> A win adds 1 − that chance; a loss subtracts the chance. Only games between Division I teams count, and the score does not matter.</li>
+      <li><b>Fill the field of ${BRACKET.field}.</b> One automatic bid per conference (fewest conference losses, ties to WAB), then the best remaining WAB. Seed lines run down the list four at a time; the last ${BRACKET.firstFour} at-large teams and the last ${BRACKET.firstFour} automatic bids play in the First Four.</li>
+    </ol>
     <h2>Game rating (one player, one game)</h2>
     <p class="lede">The top-performers page rates a single box-score line. It is a separate, simpler calculation from season OVR and uses fixed constants, so a number means the same thing on any night.</p>
     <ol class="steps">
       <li><b>Game Score.</b> John Hollinger's public box-score formula:
         <span class="eq">${GAME.terms.map((t, i) => `${i ? (t.w < 0 ? '− ' : '+ ') : ''}${Math.abs(t.w) === 1 ? '' : Math.abs(t.w) + ' × '}${esc(t.label.toLowerCase())}`).join(' ')}</span></li>
-      <li><b>Adjust for the opponent.</b> The same line counts for more against a better team:
-        <span class="eq">adjusted = Game Score + ${GAME.oppWeight} × opponent's adjusted net rating</span>
-        An opponent outside Division I is counted as ${GAME.nonD1Net}.</li>
+      <li><b>Measure it against the matchup.</b> The question is not how big the line was but how much bigger than expected, the same idea as Wins Above Bubble. An average team is expected to lose this many points to the opponent:
+        <span class="eq">matchup = opponent's adjusted net rating × ${GAME.possessions} possessions ÷ 100, + ${GAME.homeEdge} on the road, − ${GAME.homeEdge} at home</span>
+        Five players share that at any moment, so he carries one fifth of it for the minutes he played:
+        <span class="eq">adjusted = Game Score + matchup × minutes ÷ 200</span>
+        An opponent outside Division I is counted as ${GAME.nonD1Net}. None of these numbers is fitted to the results; the backtest checks that a player's adjusted score no longer depends on who or where he played.</li>
       <li><b>Put it on the 20–99 scale.</b>
         <span class="eq">Game rating = ${GAME.scaleBase} + ${GAME.scalePer} × adjusted, limited to 20–99</span>
         So an adjusted Game Score of 10 is a ${GAME.scaleBase + GAME.scalePer * 10}, 20 is a ${GAME.scaleBase + GAME.scalePer * 20}, and 99 takes about ${fmt((99 - GAME.scaleBase) / GAME.scalePer, 1)}.</li>
@@ -495,12 +507,87 @@ function distTable() {
   </tbody></table><p class="count">Computed from ${result.poolSize.toLocaleString()} regulars.</p>`;
 }
 
+// ---------- bracket ----------
+let bracket;   // computed once per page load; it does not depend on the rating weights
+const getBracket = () => (bracket === undefined ? (bracket = computeBracket(dataset)) : bracket);
+const wabChip = t => `<span class="ovr${t.bid ? ' t-Elite' : ''}">${signed(t.wab, 2)}</span>`;
+const rec = t => (t.wins !== null && t.wins !== undefined ? `${t.wins}-${t.losses}` : `${t.d1Wins}-${t.d1Losses}`);
+const teamBtn = (t, extra = '') => `<button class="tm${t.bid === 'auto' ? ' aq' : ''}" data-resume="${esc(t.id)}"><b>${esc(t.name)}</b><small>${esc(rec(t))} · ${signed(t.wab, 2)}${t.bid === 'auto' ? ' · auto' : ''}${t.playIn ? ' · First Four' : ''}${extra}</small></button>`;
+function bracketTable(b) {
+  const q = ui.q.trim().toLowerCase();
+  const list = b.teams.filter(t => (!ui.conf || t.conf === ui.conf) && (!q || t.name.toLowerCase().includes(q))).slice(0, ui.limit);
+  const status = t => (t.seed ? `${t.seed} seed${t.bid === 'auto' ? ' (auto)' : ''}` : 'out');
+  const rows = list.map(t => `<tr data-resume="${esc(t.id)}"><td class="rk">${t.rank}</td><td>${wabChip(t)}</td>
+    <td class="who"><b>${esc(t.name)}</b><small>${esc(t.conf)} · ${esc(rec(t))}${t.confWins + t.confLosses ? ` · ${t.confWins}-${t.confLosses} conf` : ''}</small></td>
+    <td class="num">${esc(status(t))}</td><td class="num hide-s">#${t.netRank}</td><td class="num hide-s">${signed(t.adjNet, 1)}</td></tr>`).join('');
+  return `<table class="tbl"><thead><tr><th>Rk</th><th>WAB</th><th>Team</th><th class="num">Bracket</th><th class="num hide-s" title="Rank by adjusted net rating">Power rk</th><th class="num hide-s">Adj net</th></tr></thead>
+    <tbody>${rows || '<tr><td colspan="6">No teams match.</td></tr>'}</tbody></table>
+    ${list.length >= ui.limit ? '<button class="btn more" id="more">Show more</button>' : ''}`;
+}
+function renderBracket(root) {
+  const b = getBracket();
+  if (!b) { root.innerHTML = '<h1>Bracket</h1><p class="lede">The bracket is built from game results, and none are loaded yet. It appears after the next nightly refresh.</p>'; return; }
+  const byId = new Map(b.teams.map(t => [t.id, t]));
+  const group = (title, ids, note) => `<div class="bub"><h3>${title}</h3><p class="note">${note}</p><div class="tms">${ids.map(id => teamBtn(byId.get(id))).join('')}</div></div>`;
+  const linesHtml = Array.from({ length: 16 }, (_, i) => i + 1).map(s => `<tr><td class="seed">${s}</td><td><div class="tms">${b.field.filter(t => t.seed === s).map(t => teamBtn(t)).join('')}</div></td></tr>`).join('');
+  const confs = Object.entries(b.byConf).sort((x, y) => y[1] - x[1] || (x[0] < y[0] ? -1 : 1));
+  const through = dataset.games.at(-1)[0];
+  root.innerHTML = `
+    <h1>Bracket, if the season ended today</h1>
+    <p class="lede">The 68 teams and their seed lines, picked by one published rule: <b>Wins Above Bubble</b>. For every game, how often would a bubble team have won it, against that opponent, in that building? A win adds the rest; a loss takes the chance away. Tap a team for its game-by-game arithmetic.</p>
+    <p class="status done">Through ${esc(prettyDate(through))}: ${b.games.toLocaleString()} games between Division I teams · ${b.autoBids} automatic bids, ${b.atLargeBids} at-large · bubble team rated like ${esc(b.bubble.team)} (adjusted net ${signed(b.bubble.adjNet, 1)})</p>
+    <h2>Seed lines</h2>
+    <table class="tbl lines"><tbody>${linesHtml}</tbody></table>
+    <p class="note">“auto” is a conference's automatic bid: its team with the fewest conference losses, ties broken by WAB. The last four at-large teams and the last four automatic bids play in the First Four. Seed lines only: regions, and the committee's rules about rematches and travel, are not modelled.</p>
+    <h2>The bubble</h2>
+    <div class="bubs">
+      ${group('Last four byes', b.lastFourByes, 'In, and not in the First Four.')}
+      ${group('Last four in', b.lastFourIn, 'Playing in the First Four.')}
+      ${group('First four out', b.firstFourOut, 'The next at-large teams.')}
+      ${group('Next four out', b.nextFourOut, '')}
+    </div>
+    <h2>Bids by conference</h2>
+    <p class="confbids">${confs.filter(([, n]) => n > 1).map(([c, n]) => `<span><b>${n}</b> ${esc(c)}</span>`).join('')}<span><b>${confs.filter(([, n]) => n === 1).length}</b> one-bid conferences</span></p>
+    <h2>Every team by Wins Above Bubble</h2>
+    <div class="controls">
+      <input type="search" id="q" placeholder="Search team" value="${esc(ui.q)}" aria-label="Search team">
+      <select id="conf" aria-label="Conference"><option value="">All conferences</option>${confOptions()}</select>
+    </div>
+    <div id="list">${bracketTable(b)}</div>`;
+  const redraw = () => { $('#list', root).innerHTML = bracketTable(b); };
+  $('#q', root).addEventListener('input', e => { ui.q = e.target.value; redraw(); });
+  $('#conf', root).addEventListener('change', e => { ui.conf = e.target.value; redraw(); });
+  root.onclick = e => {
+    if (e.target.id === 'more') { ui.limit += 100; redraw(); return; }
+    const el = e.target.closest('[data-resume]'); if (el) openResume(el.dataset.resume);
+  };
+}
+function openResume(id) {
+  const b = getBracket(); const t = b && b.teams.find(x => String(x.id) === String(id)); if (!t) return;
+  const where = g => (g.site === 'h' ? 'vs' : g.site === 'a' ? 'at' : 'vs (N)');
+  const rows = t.games.map(g => `<tr><td>${esc(where(g))} ${esc(g.opp)} <small>(${signed(g.oppNet, 1)})</small></td>
+    <td>${g.won ? 'W' : 'L'} ${g.pts}-${g.oppPts}</td><td>${Math.round(g.p * 100)}%</td>
+    <td class="${g.adds >= 0 ? 'pos' : 'neg'}">${signed(g.adds, 2)}</td></tr>`).join('');
+  const other = (t.wins ?? 0) + (t.losses ?? 0) - t.games.length;
+  $('#sheetBody').innerHTML = `
+    <div class="head">${wabChip(t)}<div><h1>${esc(t.name)}</h1>
+      <p>${esc(t.conf)} · ${esc(rec(t))}${t.confWins + t.confLosses ? ` · ${t.confWins}-${t.confLosses} in conference` : ''}</p>
+      <p>WAB #${t.rank} of ${b.teams.length} · ${t.seed ? `${t.seed} seed, ${t.bid === 'auto' ? 'automatic bid' : 'at-large'}${t.playIn ? ', First Four' : ''}` : 'not in the field'} · power #${t.netRank} (adjusted net ${signed(t.adjNet, 1)})</p></div></div>
+    <table class="receipt">
+      <thead><tr><th>Game (opponent's adjusted net)</th><th>Result</th><th title="How often a bubble team wins this game">Bubble wins</th><th>Adds</th></tr></thead>
+      <tbody>${rows}</tbody>
+      <tfoot><tr class="total"><td colspan="3">Wins Above Bubble (sum of “Adds”)</td><td>${signed(t.wab, 2)}</td></tr></tfoot>
+    </table>
+    <p class="note">“Bubble wins” is how often a team rated like ${esc(b.bubble.team)} (adjusted net ${signed(b.bubble.adjNet, 1)}, ranked ${b.bubble.rank}th) would win that game: the rating gap over ${GAME.possessions} possessions, ${GAME.homeEdge} points for home court, and a ${BRACKET.marginSd}-point scatter. A win adds 100% minus that; a loss subtracts it. The score does not matter, only who won.${other > 0 ? ` ${other} game${other === 1 ? '' : 's'} against teams outside Division I ${other === 1 ? 'is' : 'are'} not counted.` : ''}</p>`;
+  showSheet();
+}
+
 // ---------- boot ----------
 function render() {
   const r = route(); const root = $('#app');
   document.querySelectorAll('#nav a').forEach(a => a.classList.toggle('on', a.dataset.view === r.view));
   ui.limit = 100;
-  if (r.view === 'daily') renderDaily(root); else if (r.view === 'teams') renderTeams(root);
+  if (r.view === 'daily') renderDaily(root); else if (r.view === 'teams') renderTeams(root); else if (r.view === 'bracket') renderBracket(root);
   else if (r.view === 'formula') renderFormula(root); else renderPlayers(root);
 }
 async function loadDataset() {
