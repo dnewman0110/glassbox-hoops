@@ -1,10 +1,11 @@
 import { computeRatings, rateDay, COMPONENTS, DEFAULTS, GAME } from '../public/formula.js';
-import { confKey, confLabel, dayStatus, filterLines, lineResult, performersText, prettyDay, resolveConfs } from '../public/shared.js';
+import { buildDist, confKey, confLabel, dayStatus, filterLines, lineResult, percentile, performersText, prettyDay, resolveConfs } from '../public/shared.js';
 import { ingest, fetchSlate, pullDay, gameDay } from './ingest.js';
 
 const KEY = 'dataset:current';
-const DAY_KEY = 'daily:', LIVE_KEY = 'live:', POS_KEY = 'positions';
-const DAY_TTL = 60 * 86400, POS_TTL = 7 * 86400, LIVE_TTL = 3 * 86400;
+const DAY_KEY = 'daily:', LIVE_KEY = 'live:', POS_KEY = 'positions', DIST_KEY = 'dist:season';
+// Game days are kept 200 days so a whole season (Nov-Apr) is available for percentiles.
+const DAY_TTL = 200 * 86400, POS_TTL = 7 * 86400, LIVE_TTL = 3 * 86400;
 const NIGHTLY = '17 10 * * *';
 // Same-day updates: at most one box-score pull per PULL_GAP while games are finishing.
 const PULL_GAP_MS = 25 * 60e3, MAX_PULLS_PER_DAY = 24, MAX_PULLS_AFTER_DONE = 3;
@@ -45,6 +46,41 @@ function playersCsv(r) {
 
 const storedDates = async env => (await env.DATA.list({ prefix: DAY_KEY })).keys.map(k => k.name.slice(DAY_KEY.length)).filter(isDate);
 
+// Season-to-date distribution of Game ratings per conference, for the percentile on each line.
+// Rebuilt from every stored game day of the current season whenever new lines arrive.
+async function rebuildDist(env, dataset) {
+  const seasonStart = `${dataset.meta.season - 1}-10-01`;
+  const dates = (await storedDates(env)).filter(d => d >= seasonStart).sort();
+  const lines = [];
+  for (const d of dates) {
+    const day = await env.DATA.get(DAY_KEY + d, 'json');
+    if (day && day.lines && day.lines.length) lines.push(...rateDay(day, dataset.teams));
+  }
+  const conf = buildDist(lines);
+  const dist = { season: dataset.meta.season, updatedAt: new Date().toISOString(), days: dates.length,
+    sizes: Object.fromEntries(Object.entries(conf).map(([k, v]) => [k, v.length])), conf };
+  await env.DATA.put(DIST_KEY, JSON.stringify(dist));
+  return dist;
+}
+
+// One-time season backfill: pull every game day in [from, to] (one stats call each).
+async function backfill(env, from, to) {
+  const dataset = JSON.parse(await env.DATA.get(KEY));
+  let stored = 0, calls = 0;
+  for (let d = from; d <= to; d = new Date(Date.parse(`${d}T12:00:00Z`) + 86400e3).toISOString().slice(0, 10)) {
+    const old = await env.DATA.get(DAY_KEY + d, 'json');
+    const day = await pullDay({ apiKey: env.CBBD_API_KEY, day: d, teams: dataset.teams, players: dataset.players }); calls++;
+    if (day.games && (!old || day.games >= old.games)) {
+      if (old && old.slate) { day.slate = old.slate; day.updatedAt = old.updatedAt; }
+      await env.DATA.put(DAY_KEY + d, JSON.stringify(day), { expirationTtl: DAY_TTL }); stored++;
+    }
+  }
+  dataset.meta.dailyDates = (await storedDates(env)).sort().reverse();
+  await env.DATA.put(KEY, JSON.stringify(dataset));
+  const dist = await rebuildDist(env, dataset);
+  return { from, to, calls, storedDays: stored, dist: { days: dist.days, sizes: dist.sizes } };
+}
+
 // The full nightly refresh: season stats, positions, and the last few game days.
 async function refresh(env, days = 3) {
   const knownPositions = (await env.DATA.get(POS_KEY, 'json')) || {};
@@ -66,6 +102,7 @@ async function refresh(env, days = 3) {
     dataset.daily = await env.DATA.get(DAY_KEY + dataset.meta.dailyDates[0], 'json');
   }
   await env.DATA.put(KEY, JSON.stringify(dataset));
+  await rebuildDist(env, dataset); // opponent strength changes nightly, so re-rate the season
   console.log(`refreshed: ${dataset.players.length} players, ${dataset.teams.length} teams, ${dayList.length} game days, ${dataset.meta.apiCalls} API calls`);
   return dataset.meta;
 }
@@ -101,6 +138,7 @@ async function liveTick(env, now = new Date()) {
     dataset.meta.dailyDates = [...new Set([date, ...(dataset.meta.dailyDates || [])])].sort().reverse();
     dataset.meta.liveAt = day.updatedAt;
     await env.DATA.put(KEY, JSON.stringify(dataset));
+    await rebuildDist(env, dataset);
   }
   state.sig = sig;
   await env.DATA.put(LIVE_KEY + date, JSON.stringify(state), { expirationTtl: LIVE_TTL });
@@ -133,9 +171,16 @@ async function dailyRatings(env, request, url) {
   const { games, ...status } = dayStatus(day, dataset.teams, confs, cg);
   const lines = filterLines(rateDay(day, dataset.teams), confs, cg);
   lines.forEach((l, i) => { l.rank = i + 1; });
+  // pct: share of the player's conference's performances this season (10+ min) this line beats.
+  const dist = await env.DATA.get(DIST_KEY, 'json');
+  const distOk = dist && dist.season === dataset.meta.season;
+  if (distOk) for (const l of lines) l.pct = percentile(dist.conf[l.conf], l.rating);
   const limit = Math.max(1, Math.min(2000, +url.searchParams.get('limit') || 2000));
   return json({ date: day.date, conferences: confs, conferenceGamesOnly: cg, status, updatedAt: day.updatedAt || dataset.meta.updatedAt,
-    dates, formula: GAME, lines: lines.slice(0, limit) }, fresh);
+    dates, formula: GAME,
+    percentile: distOk ? { definition: 'share of the conference\'s Game ratings this season (10+ minutes) that this line beats',
+      updatedAt: dist.updatedAt, days: dist.days, pool: Object.fromEntries(confs.length ? confs.map(c => [c, dist.sizes[c] || 0]) : Object.entries(dist.sizes)) } : null,
+    lines: lines.slice(0, limit) }, fresh);
 }
 
 // Atom feed of finished days: /feed/a10.xml, /feed/a10+mwc+big-east.xml, /feed/all.xml.
@@ -200,6 +245,13 @@ export default {
           return json({ ...meta, live: await liveTick(env) }, noStore);
         }
         if (url.pathname === '/api/admin/live') return json(await liveTick(env), noStore);
+        if (url.pathname === '/api/admin/backfill') {   // ?from=2026-11-03&to=2026-12-31
+          const from = url.searchParams.get('from'), to = url.searchParams.get('to') || gameDay(new Date());
+          if (!isDate(from) || !isDate(to) || from > to || (Date.parse(to) - Date.parse(from)) / 864e5 > 200) {
+            return json({ error: 'need from/to as YYYY-MM-DD, at most 200 days apart' }, { status: 400, ...noStore });
+          }
+          return json(await backfill(env, from, to), noStore);
+        }
       }
       if (url.pathname.startsWith('/api/')) return json({ error: 'not found' }, { status: 404 });
     } catch (err) {

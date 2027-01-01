@@ -31,6 +31,24 @@ export function dayStatus(day, teams, confs = [], confGamesOnly = false) {
   return { known: true, total: games.length, final, live, complete: games.length > 0 && final === games.length, games };
 }
 
+// Season percentile of a Game rating: the share of that conference's performances this
+// season (players with 10+ minutes) that it beats. 95 means better than 95% of them.
+export const PCT_MIN_MINUTES = 10;
+export function buildDist(ratedLines) {
+  const byConf = {};
+  for (const l of ratedLines) {
+    if (l.conf && (l.min || 0) >= PCT_MIN_MINUTES) (byConf[l.conf] ||= []).push(Math.round(l.rating * 10) / 10);
+  }
+  for (const k of Object.keys(byConf)) byConf[k].sort((a, b) => a - b);
+  return byConf;
+}
+export function percentile(sorted, rating) {
+  if (!sorted || !sorted.length) return null;
+  let lo = 0, hi = sorted.length;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (sorted[mid] < rating) lo = mid + 1; else hi = mid; }
+  return Math.floor((100 * lo) / sorted.length); // share strictly below
+}
+
 export function filterLines(rows, confs = [], confGamesOnly = false) {
   const want = new Set(confs);
   return rows.filter(l => (!want.size || want.has(l.conf)) && (!confGamesOnly || l.cg));
