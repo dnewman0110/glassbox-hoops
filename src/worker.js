@@ -225,8 +225,13 @@ async function notify(env, title, message) {
   const topic = String(env.NTFY_TOPIC || '').trim();
   if (!topic) return false;
   try {
+    // Without an access token ntfy counts messages per sending address, and Cloudflare's are shared:
+    // anonymous pushes from a Worker are refused with HTTP 429. NTFY_TOKEN makes the quota our own.
+    const token = String(env.NTFY_TOKEN || '').trim();
     const res = await fetch(`https://ntfy.sh/${topic}`, { method: 'POST', body: message,
-      headers: { Title: title.replace(/[^\x20-\x7e]/g, ''), Priority: 'high', Tags: 'basketball', Click: 'https://glassboxhoops.com/' } });
+      headers: { Title: title.replace(/[^\x20-\x7e]/g, ''), Priority: 'high', Tags: 'basketball', Click: 'https://glassboxhoops.com/',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}) } });
+    if (!res.ok) console.error(`ntfy refused the alert "${title}": HTTP ${res.status}`);
     return res.ok;
   } catch { return false; }
 }
