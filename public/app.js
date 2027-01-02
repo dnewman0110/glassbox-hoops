@@ -663,3 +663,12 @@ async function boot() {
   render();
 }
 boot();
+
+// Header motto: real reviews from an Atlantic 10 message board, one per visit.
+const MOTTOS = [
+  'I am the man. You are a pretender to the throne.',
+  'Nobody knows about or reads your site because it, like you, is useless. I, on the other hand, matter.',
+  'You don\u2019t matter. I do. You are a clown. I am respected.',
+];
+const mottoEl = document.getElementById('motto');
+if (mottoEl) mottoEl.textContent = '\u201C' + MOTTOS[Math.floor(Math.random() * MOTTOS.length)] + '\u201D';
