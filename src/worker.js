@@ -1,4 +1,5 @@
 import { computeRatings, computeBracket, rateDay, BRACKET, COMPONENTS, DEFAULTS, GAME } from '../public/formula.js';
+import { ackPush, saveSubscription, sendPush, setupPage, subscriptionCount } from './webpush.js';
 import { callback as xCallback, connect as xConnect } from './xconnect.js';
 import { donePushes, flushPushes, pendingPushes, queuePush, verifyGithub } from './outbox.js';
 import { buildDist, confKey, confLabel, dayStatus, filterLines, lineResult, percentile, performersText, prettyDay, resolveConfs, trackTiming } from '../public/shared.js';
@@ -224,6 +225,8 @@ async function liveTick(env, now = new Date()) {
 
 // Phone alert through ntfy (the NTFY_TOPIC secret). Never throws; does nothing without a topic.
 async function notify(env, title, message) {
+  const click = 'https://glassboxhoops.com/';
+  if ((await sendPush(env, { title, message, click }).catch(() => ({ accepted: 0 }))).accepted) return true;   // straight to the phone
   const topic = String(env.NTFY_TOPIC || '').trim();
   if (!topic) return false;
   try {
@@ -374,6 +377,19 @@ export default {
   },
   async route(request, env, url) {
     try {
+      if (url.pathname.startsWith('/api/push/')) {
+        const noStore = { headers: { 'cache-control': 'no-store' } };
+        if (url.pathname === '/api/push/ack') return json({ ok: await ackPush(env, url.searchParams.get('id')) }, noStore);
+        const key = await env.DATA.get('push:key');
+        if (!key || url.searchParams.get('k') !== key) return json({ error: 'this link is not valid or has expired' }, { status: 403, ...noStore });
+        if (url.pathname === '/api/push/setup') return setupPage(key, env.VAPID_PUBLIC);
+        if (url.pathname === '/api/push/subscribe' && request.method === 'POST') {
+          if (!(await saveSubscription(env, await request.json().catch(() => null)))) return json({ error: 'not a subscription' }, { status: 400, ...noStore });
+          const test = await sendPush(env, { title: 'Glassbox can reach this phone', message: 'Reply drafts and alerts will arrive like this one.', click: 'https://glassboxhoops.com/' });
+          return json({ ok: true, devices: await subscriptionCount(env), test }, noStore);
+        }
+        return json({ error: 'not found' }, { status: 404, ...noStore });
+      }
       if (url.pathname === '/api/x/connect') return await xConnect(env, url);      // phone sign-in for the bots' X account
       if (url.pathname === '/api/x/callback') return await xCallback(env, url);
       if (url.pathname === '/api/dataset') return json(await loadDataset(env, request));
@@ -410,6 +426,9 @@ export default {
           if (!env.OUTBOX_KEY || bearer !== env.OUTBOX_KEY) return json({ error: 'unauthorized' }, { status: 401, ...noStore });
           const item = await request.json().catch(() => null);
           if (!item || !item.title || !item.message) return json({ error: 'title and message are required' }, { status: 400, ...noStore });
+          // Straight to the phone if it has subscribed; otherwise queue it for ntfy (retried every minute, and by GitHub).
+          const pushed = await sendPush(env, item).catch(() => ({ accepted: 0 }));
+          if (pushed.accepted) return json({ pushed: pushed.accepted, id: pushed.id }, noStore);
           await queuePush(env, item);
           return json({ queued: true }, noStore);
         }

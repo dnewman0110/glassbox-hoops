@@ -7,6 +7,8 @@
 //
 // The workflow holds no secret. It proves who it is with the signed identity token GitHub issues to
 // every Actions run, which verifyGithub() checks against GitHub's public keys.
+import { sendPush } from './webpush.js';
+
 const PREFIX = 'out:';
 export const AUDIENCE = 'glassboxhoops-outbox';
 export const REPO = 'dnewman0110/glassbox-hoops';
@@ -34,9 +36,11 @@ export async function donePushes(env, ids) {
 // is late. If GitHub sends one at the same moment the phone gets it twice, which is harmless.
 export async function flushPushes(env, fetchImpl = fetch) {
   const topic = String(env.NTFY_TOPIC || '').trim();
-  if (!topic) return 0;
   const sent = [];
   for (const it of await pendingPushes(env)) {
+    // Straight to the phone if it has subscribed since this was queued; otherwise ntfy.
+    if ((await sendPush(env, it, fetchImpl).catch(() => ({ accepted: 0 }))).accepted) { sent.push(it.id); continue; }
+    if (!topic) continue;
     const headers = { Title: it.title.replace(/[^\x20-\x7e]/g, ''), Priority: 'high', Tags: 'basketball' };
     if (it.click) { headers.Click = it.click; headers.Actions = `view, Open, ${it.click}, clear=true`; }
     const res = await fetchImpl(`https://ntfy.sh/${topic}`, { method: 'POST', headers, body: it.message }).catch(() => null);
