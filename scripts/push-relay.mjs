@@ -20,3 +20,4 @@ for (const it of items) {
 if (done.length) await fetch(`${SITE}/api/outbox/done`, { method: 'POST', headers: auth, body: JSON.stringify({ ids: done }) });
 console.log(`${items.length} queued, ${done.length} sent`);
 if (done.length < items.length) process.exit(1);
+// (2027-01-02: touched to trigger a run while the schedule was not yet firing.)
