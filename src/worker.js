@@ -377,6 +377,14 @@ export default {
   },
   async route(request, env, url) {
     try {
+      if (url.pathname === '/api/hit') {   // a visitor arrived from a tagged link in a reply (the A/B outcome)
+        const tag = url.searchParams.get('r') || '';
+        if (/^[ab][0-9a-z]{5}$/.test(tag)) {
+          const at = new Date().toISOString();
+          await env.DATA.put(`hit:${at}:${tag}:${crypto.randomUUID().slice(0, 6)}`, JSON.stringify({ at, tag }));
+        }
+        return new Response(null, { status: 204, headers: { 'cache-control': 'no-store' } });
+      }
       if (url.pathname.startsWith('/api/push/')) {
         const noStore = { headers: { 'cache-control': 'no-store' } };
         if (url.pathname === '/api/push/ack') return json({ ok: await ackPush(env, url.searchParams.get('id')) }, noStore);

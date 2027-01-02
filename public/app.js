@@ -683,6 +683,17 @@ async function boot() {
 }
 boot();
 
+// A visit from a tagged link in a reply (?r=a1x9k3) is reported once, then the tag is dropped from the
+// address so a reload or a shared link does not count again. No personal details are sent.
+{
+  const tag = new URLSearchParams(location.search).get('r');
+  if (tag && /^[ab][0-9a-z]{5}$/.test(tag)) {
+    const hit = '/api/hit?r=' + tag;
+    if (!(navigator.sendBeacon && navigator.sendBeacon(hit))) fetch(hit, { method: 'POST', keepalive: true }).catch(() => {});
+    history.replaceState(history.state, '', location.pathname + location.hash);
+  }
+}
+
 // Header motto: real reviews from an Atlantic 10 message board, one per visit.
 const MOTTOS = [
   'I am the man. You are a pretender to the throne.',
