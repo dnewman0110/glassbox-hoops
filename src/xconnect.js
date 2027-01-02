@@ -5,7 +5,9 @@
 // so the link is useless to anyone else; the personal account is refused outright.
 const AUTHORIZE = 'https://x.com/i/oauth2/authorize';
 const TOKEN = 'https://api.x.com/2/oauth2/token';
-export const CALLBACK = 'https://glassboxhoops.com/api/x/callback';
+// The address X returns to must be on the X app's callback list. This one already is (the Caroline
+// game page on GitHub Pages); that page forwards the return trip to /api/x/callback here at once.
+export const CALLBACK = 'https://dnewman0110.github.io/caroline_game/';
 const SCOPES = 'tweet.read tweet.write users.read offline.access';
 const BOTS = { reply: { kv: 'REPLY_KV', label: 'reply bot' }, index: { kv: 'INDEX_KV', label: 'index bot' } };
 
