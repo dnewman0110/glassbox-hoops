@@ -1,4 +1,5 @@
 import { computeRatings, computeBracket, rateDay, BRACKET, COMPONENTS, DEFAULTS, GAME } from '../public/formula.js';
+import { callback as xCallback, connect as xConnect } from './xconnect.js';
 import { donePushes, pendingPushes, queuePush, verifyGithub } from './outbox.js';
 import { buildDist, confKey, confLabel, dayStatus, filterLines, lineResult, percentile, performersText, prettyDay, resolveConfs, trackTiming } from '../public/shared.js';
 import { ingest, fetchSlate, pullDay, gameDay, scheduleStrength, buildResults, espnLines, fetchSummary, liveGames, mergeLines, nextCheck, playerIndex } from './ingest.js';
@@ -373,6 +374,8 @@ export default {
   },
   async route(request, env, url) {
     try {
+      if (url.pathname === '/api/x/connect') return await xConnect(env, url);      // phone sign-in for the bots' X account
+      if (url.pathname === '/api/x/callback') return await xCallback(env, url);
       if (url.pathname === '/api/dataset') return json(await loadDataset(env, request));
       if (url.pathname === '/api/formula') return json({ components: COMPONENTS, defaults: DEFAULTS, game: GAME, source: '/formula.js' });
       if (url.pathname === '/api/daily') return await dailyRatings(env, request, url);

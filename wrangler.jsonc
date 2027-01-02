@@ -4,7 +4,12 @@
   "compatibility_date": "2026-11-01",
   "assets": { "directory": "./public", "binding": "ASSETS", "not_found_handling": "single-page-application",
               "run_worker_first": ["/api/*", "/feed/*"] },
-  "kv_namespaces": [{ "binding": "DATA", "id": "dc38ca8ba69e4075a416af1544498333" }],
+  "kv_namespaces": [
+    { "binding": "DATA", "id": "dc38ca8ba69e4075a416af1544498333" },
+    // The two bots' own storage, written only by the X sign-in page (src/xconnect.js).
+    { "binding": "REPLY_KV", "id": "b736fbc24f574974a492e118a5286642" },
+    { "binding": "INDEX_KV", "id": "c8f10bdac47844908e24a29681212fed" }
+  ],
   // 10:17 UTC daily = ~2-3am Pacific, after West Coast games have posted.
   // Every minute: live box scores for games in progress, and which of today's games are final.
   // (The check goes back to sleep at once when no game is on or about to start.)
