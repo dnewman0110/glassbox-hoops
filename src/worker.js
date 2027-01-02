@@ -225,14 +225,23 @@ async function notify(env, title, message) {
   const topic = String(env.NTFY_TOPIC || '').trim();
   if (!topic) return false;
   try {
-    // Without an access token ntfy counts messages per sending address, and Cloudflare's are shared:
-    // anonymous pushes from a Worker are refused with HTTP 429. NTFY_TOKEN makes the quota our own.
+    // ntfy's free quota is counted per sending address, and Cloudflare's are shared with everyone
+    // else's Workers, so about 4 pushes in 10 are refused with HTTP 429 (measured 2027-01-01; an
+    // access token does not change it on the free plan). Each attempt leaves from a different
+    // address, so a refused push is simply tried again.
     const token = String(env.NTFY_TOKEN || '').trim();
-    const res = await fetch(`https://ntfy.sh/${topic}`, { method: 'POST', body: message,
-      headers: { Title: title.replace(/[^\x20-\x7e]/g, ''), Priority: 'high', Tags: 'basketball', Click: 'https://glassboxhoops.com/',
-        ...(token ? { Authorization: `Bearer ${token}` } : {}) } });
-    if (!res.ok) console.error(`ntfy refused the alert "${title}": HTTP ${res.status}`);
-    return res.ok;
+    let status = 0;
+    for (let i = 0; i < 7; i++) {
+      if (i) await new Promise(r => setTimeout(r, 300));
+      const res = await fetch(`https://ntfy.sh/${topic}`, { method: 'POST', body: message,
+        headers: { Title: title.replace(/[^\x20-\x7e]/g, ''), Priority: 'high', Tags: 'basketball', Click: 'https://glassboxhoops.com/',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}) } }).catch(() => null);
+      if (res && res.ok) return true;
+      status = res ? res.status : 0;
+      if (res && status !== 429 && status < 500) break;
+    }
+    console.error(`ntfy refused the alert "${title}": HTTP ${status}`);
+    return false;
   } catch { return false; }
 }
 // A failing job is reported once an hour at most, and only when the message changes.
