@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { AUDIENCE, REPO, donePushes, pendingPushes, queuePush, verifyGithub } from '../src/outbox.js';
+import { AUDIENCE, REPO, donePushes, flushPushes, pendingPushes, queuePush, verifyGithub } from '../src/outbox.js';
 
 const b64u = b => Buffer.from(b).toString('base64url');
 async function signer() {
@@ -41,4 +41,16 @@ test('a queued push stays until the relay says it was sent', async () => {
   assert.equal(store.has('day:2027-01-01'), true);
   await donePushes(env, [items[0].id]);
   assert.equal((await pendingPushes(env)).length, 0);
+});
+
+test('the every-minute retry sends what it can and leaves the rest queued', async () => {
+  const store = new Map();
+  const env = { NTFY_TOPIC: 't', DATA: { put: async (k, v) => { store.set(k, v); }, get: async k => JSON.parse(store.get(k) || 'null'), delete: async k => { store.delete(k); },
+    list: async ({ prefix }) => ({ keys: [...store.keys()].filter(k => k.startsWith(prefix)).map(name => ({ name })) }) } };
+  await queuePush(env, { title: 'one', message: 'a', click: 'https://x.com/intent/post' });
+  await queuePush(env, { title: 'two', message: 'b' });
+  const f = async (url, init) => new Response('', { status: init.headers.Title === 'one' ? 200 : 429 });
+  assert.equal(await flushPushes(env, f), 1);
+  const left = await pendingPushes(env);
+  assert.deepEqual(left.map(i => i.title), ['two']);
 });

@@ -29,6 +29,23 @@ export async function donePushes(env, ids) {
   for (const id of ids) if (typeof id === 'string' && id.startsWith(PREFIX)) await env.DATA.delete(id);
 }
 
+// Every minute the site also tries the queue itself, once per item. About half of pushes from
+// Cloudflare get through, so most queued ones go within a few minutes even if the GitHub schedule
+// is late. If GitHub sends one at the same moment the phone gets it twice, which is harmless.
+export async function flushPushes(env, fetchImpl = fetch) {
+  const topic = String(env.NTFY_TOPIC || '').trim();
+  if (!topic) return 0;
+  const sent = [];
+  for (const it of await pendingPushes(env)) {
+    const headers = { Title: it.title.replace(/[^\x20-\x7e]/g, ''), Priority: 'high', Tags: 'basketball' };
+    if (it.click) { headers.Click = it.click; headers.Actions = `view, Open, ${it.click}, clear=true`; }
+    const res = await fetchImpl(`https://ntfy.sh/${topic}`, { method: 'POST', headers, body: it.message }).catch(() => null);
+    if (res && res.ok) sent.push(it.id);
+  }
+  await donePushes(env, sent);
+  return sent.length;
+}
+
 const b64 = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(s.length / 4) * 4, '=')), c => c.charCodeAt(0));
 // True only for a token GitHub signed for a run of this repository's main branch, asking for us.
 export async function verifyGithub(token, { fetchImpl = fetch, now = Date.now(), repo = REPO, audience = AUDIENCE } = {}) {

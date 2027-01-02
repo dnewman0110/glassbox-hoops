@@ -1,6 +1,6 @@
 import { computeRatings, computeBracket, rateDay, BRACKET, COMPONENTS, DEFAULTS, GAME } from '../public/formula.js';
 import { callback as xCallback, connect as xConnect } from './xconnect.js';
-import { donePushes, pendingPushes, queuePush, verifyGithub } from './outbox.js';
+import { donePushes, flushPushes, pendingPushes, queuePush, verifyGithub } from './outbox.js';
 import { buildDist, confKey, confLabel, dayStatus, filterLines, lineResult, percentile, performersText, prettyDay, resolveConfs, trackTiming } from '../public/shared.js';
 import { ingest, fetchSlate, pullDay, gameDay, scheduleStrength, buildResults, espnLines, fetchSummary, liveGames, mergeLines, nextCheck, playerIndex } from './ingest.js';
 
@@ -446,6 +446,7 @@ export default {
   },
   async scheduled(event, env, ctx) {
     const nightly = event.cron === NIGHTLY;
+    if (!nightly) ctx.waitUntil(flushPushes(env).catch(() => {}));   // queued phone pushes: try again every minute
     ctx.waitUntil((nightly ? refresh(env) : liveTick(env, new Date(event.scheduledTime || Date.now()))).catch(err => reportFailure(env, nightly ? 'nightly refresh' : 'live check', err)));
   },
 };
