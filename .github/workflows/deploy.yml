@@ -1,0 +1,25 @@
+name: Test and deploy
+# Every push to main is tested and, if the tests pass, deployed to Cloudflare. Nothing is deployed from a PC.
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', 'backtest/**', 'logs/**']
+  workflow_dispatch:
+concurrency:
+  group: deploy
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - run: npm test
+      - name: Deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then echo "::error::CLOUDFLARE_API_TOKEN is not set for this repository, so nothing was deployed."; exit 1; fi
+          npx wrangler deploy
