@@ -1,0 +1,21 @@
+name: Phone push relay
+# Sends the phone notifications that ntfy refused when a Cloudflare Worker tried (see src/outbox.js).
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/push-relay.yml', 'scripts/push-relay.mjs']
+permissions:
+  id-token: write
+  contents: read
+concurrency:
+  group: push-relay
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - run: node scripts/push-relay.mjs

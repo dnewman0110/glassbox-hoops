@@ -1,4 +1,5 @@
 import { computeRatings, computeBracket, rateDay, BRACKET, COMPONENTS, DEFAULTS, GAME } from '../public/formula.js';
+import { donePushes, pendingPushes, queuePush, verifyGithub } from './outbox.js';
 import { buildDist, confKey, confLabel, dayStatus, filterLines, lineResult, percentile, performersText, prettyDay, resolveConfs, trackTiming } from '../public/shared.js';
 import { ingest, fetchSlate, pullDay, gameDay, scheduleStrength, buildResults, espnLines, fetchSummary, liveGames, mergeLines, nextCheck, playerIndex } from './ingest.js';
 
@@ -231,7 +232,7 @@ async function notify(env, title, message) {
     // address, so a refused push is simply tried again.
     const token = String(env.NTFY_TOKEN || '').trim();
     let status = 0;
-    for (let i = 0; i < 7; i++) {
+    for (let i = 0; i < 2; i++) {
       if (i) await new Promise(r => setTimeout(r, 300));
       const res = await fetch(`https://ntfy.sh/${topic}`, { method: 'POST', body: message,
         headers: { Title: title.replace(/[^\x20-\x7e]/g, ''), Priority: 'high', Tags: 'basketball', Click: 'https://glassboxhoops.com/',
@@ -240,8 +241,10 @@ async function notify(env, title, message) {
       status = res ? res.status : 0;
       if (res && status !== 429 && status < 500) break;
     }
-    console.error(`ntfy refused the alert "${title}": HTTP ${status}`);
-    return false;
+    // Refused from here: leave it for the GitHub Actions relay (src/outbox.js), which sends within minutes.
+    await queuePush(env, { title, message, click: 'https://glassboxhoops.com/' });
+    console.log(`ntfy refused the alert "${title}" (HTTP ${status}); queued for the relay`);
+    return true;
   } catch { return false; }
 }
 // A failing job is reported once an hour at most, and only when the message changes.
@@ -396,6 +399,21 @@ export default {
             'content-disposition': 'attachment; filename="glassbox-player-ratings.csv"', 'cache-control': 'public, max-age=300' } });
         }
         return json({ meta: dataset.meta, settings: r.settings, distributions: r.dist, players: r.players, teams: r.teams });
+      }
+      if (url.pathname.startsWith('/api/outbox') && request.method === 'POST') {
+        const noStore = { headers: { 'cache-control': 'no-store' } };
+        const bearer = (request.headers.get('authorization') || '').replace(/^Bearer /i, '');
+        if (url.pathname === '/api/outbox') {   // the bots hand over a push that ntfy refused
+          if (!env.OUTBOX_KEY || bearer !== env.OUTBOX_KEY) return json({ error: 'unauthorized' }, { status: 401, ...noStore });
+          const item = await request.json().catch(() => null);
+          if (!item || !item.title || !item.message) return json({ error: 'title and message are required' }, { status: 400, ...noStore });
+          await queuePush(env, item);
+          return json({ queued: true }, noStore);
+        }
+        if (!(await verifyGithub(bearer))) return json({ error: 'unauthorized' }, { status: 401, ...noStore });
+        if (url.pathname === '/api/outbox/take') return json({ topic: String(env.NTFY_TOPIC || '').trim(), items: await pendingPushes(env) }, noStore);
+        if (url.pathname === '/api/outbox/done') { await donePushes(env, ((await request.json().catch(() => ({}))).ids || [])); return json({ ok: true }, noStore); }
+        return json({ error: 'not found' }, { status: 404, ...noStore });
       }
       if (url.pathname.startsWith('/api/admin/') && request.method === 'POST') {
         if (!env.ADMIN_TOKEN || request.headers.get('authorization') !== `Bearer ${env.ADMIN_TOKEN}`) {
