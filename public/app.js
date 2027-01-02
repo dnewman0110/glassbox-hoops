@@ -1,4 +1,5 @@
 import { BRACKET, COMPONENTS, DEFAULTS, GAME, computeBracket, computeRatings, mergeSettings, rateDay } from './formula.js';
+import { ORDER_SOURCES, courtOrders } from './courtorders.js';
 import { confKey, confLabel, dayStatus, filterLines, lineResult, performersText, resolveConfs } from './shared.js';
 
 const $ = (sel, el = document) => el.querySelector(sel);
@@ -9,6 +10,7 @@ const rawFmt = { off: 2, def: 1, sos: 1, ts: 3, ato: 2, reb: 1, stk: 1 };
 const posName = { G: 'guards', F: 'forwards/centers' };
 
 let dataset = null, result = null;
+let orders = new Map();   // player id -> court order that let him play this season
 let settings = mergeSettings();
 const ui = { q: '', conf: '', qualified: true, sort: 'ovr', limit: 100, panel: false, date: '', dateChosen: false, grp: '', confs: [], cg: false };
 const dayCache = new Map();   // date -> { day, rows (rated lines), at }
@@ -47,7 +49,20 @@ function setHash(view) {
   history.replaceState(null, '', `#/${view}${q ? '?' + q : ''}`);
   try { localStorage.setItem('glassbox.settings', q); } catch {}
 }
-function recompute() { result = computeRatings(dataset, settings); }
+function recompute() { result = computeRatings(dataset, settings); orders = courtOrders(result.players); }
+const orderTag = id => (orders.has(String(id)) ? ' · <span class="court" title="Granted a court order to play this season">⚖ court order</span>' : '');
+const teamOrders = t => result.players.filter(p => p.teamId === t.id && orders.has(String(p.id)));
+function teamOrderNote(t) {
+  const ps = teamOrders(t); if (!ps.length) return '';
+  const top = new Set(t.topIds);
+  const each = ps.map(p => `${esc(p.name)} has played ${p.g} of ${t.games} games${top.has(p.id) ? '' : ' and is not yet among the roster inputs above'}`).join('; ');
+  return `<p class="note"><span class="court">⚖ Court orders.</span> ${each}. A season rating counts every game, so games played before a player was cleared still weigh on it, and the roster half only counts the ${result.settings.teamTopN} players with the most minutes this season. Read this team's number with that in mind.</p>`;
+}
+function orderNote(id) {
+  const o = orders.get(String(id)); if (!o) return '';
+  const s = ORDER_SOURCES[o.src] || { label: 'Source', url: o.src };
+  return `<p class="note"><span class="court">⚖ Court order.</span> He was granted a court order to play a fifth season in 2026–27: ${esc(o.order)}. Reported as of ${esc(o.asOf)} (<a href="${esc(s.url)}" target="_blank" rel="noopener">${esc(s.label)}</a>). These orders are often appealed, stayed or reversed, so this is not a statement that he is eligible today.</p>`;
+}
 
 // ---------- shared pieces ----------
 const ovrChip = (ovr, tier) => `<span class="ovr t-${tier || ''}">${fmt(ovr)}</span>`;
@@ -177,7 +192,7 @@ function dailyTable(list) {
     <tr data-line="${esc(l.gameId)}:${esc(l.id)}">
       <td class="rk">${l.crank}</td>
       <td>${ovrChip(l.rating, l.tier)}</td>
-      <td class="who"><b>${esc(l.name)}</b><small>${liveTag(l)}${esc(l.team)}${l.pos ? ' · ' + esc(l.pos) : ''} · ${esc(lineResult(l))}</small></td>
+      <td class="who"><b>${esc(l.name)}</b><small>${liveTag(l)}${esc(l.team)}${l.pos ? ' · ' + esc(l.pos) : ''} · ${esc(lineResult(l))}${orderTag(l.id)}</small></td>
       <td class="num hide-s">${pctText(l)}</td>
       <td class="num">${l.pts}</td><td class="num">${l.reb}</td><td class="num">${l.ast}</td>
       <td class="num hide-s">${fmt(l.min, 0)}</td><td class="num hide-s">${l.fgm}-${l.fga}</td><td class="num hide-s">${l.tpm}-${l.tpa}</td>
@@ -304,7 +319,7 @@ function openLine(l, date) {
 // ---------- players ----------
 function playerRows() {
   const q = ui.q.trim().toLowerCase();
-  let list = result.players.filter(p => (!ui.qualified || p.qualified) && (!ui.conf || p.conf === ui.conf)
+  let list = result.players.filter(p => (ui.court ? orders.has(String(p.id)) : (!ui.qualified || p.qualified)) && (!ui.conf || p.conf === ui.conf)
     && (!q || p.name.toLowerCase().includes(q) || p.team.toLowerCase().includes(q)));
   if (ui.sort !== 'ovr') list = [...list].sort((a, b) => b.z[ui.sort] - a.z[ui.sort]);
   return list;
@@ -315,12 +330,12 @@ function playersTable() {
     <tr data-player="${esc(p.id)}">
       <td class="rk">${p.rank}</td>
       <td>${ovrChip(p.ovr, p.tier)}</td>
-      <td class="who"><b>${esc(p.name)}</b><small>${esc(p.team)}${p.pos ? ' · ' + esc(p.pos) : ''}</small></td>
+      <td class="who"><b>${esc(p.name)}</b><small>${esc(p.team)}${p.pos ? ' · ' + esc(p.pos) : ''}${orderTag(p.id)}</small></td>
       <td>${strip(p)}</td>
       <td class="num hide-s">${fmt(p.mpg)}</td><td class="num hide-s">${fmt(p.ppg)}</td>
       <td class="num hide-s">${fmt(p.rpg)}</td><td class="num hide-s">${fmt(p.apg)}</td>
     </tr>`).join('');
-  return `<p class="count">${list.length.toLocaleString()} players${ui.qualified ? ` at ${settings.poolMpg}+ minutes per team game` : ''}</p>
+  return `<p class="count">${list.length.toLocaleString()} players${ui.court ? ' who were granted a court order to play this season (a hand-kept list, not complete)' : ui.qualified ? ` at ${settings.poolMpg}+ minutes per team game` : ''}</p>
   <table class="tbl"><thead><tr><th>Rk</th><th>OVR</th><th>Player</th><th title="${COMPONENTS.map(c => c.label).join(' · ')}">Why</th>
     <th class="num hide-s">MPG</th><th class="num hide-s">PTS</th><th class="num hide-s">REB</th><th class="num hide-s">AST</th></tr></thead>
   <tbody>${rows || '<tr><td colspan="8">No players match.</td></tr>'}</tbody></table>
@@ -337,6 +352,7 @@ function renderPlayers(root, keepPanel) {
       <select id="sort" aria-label="Sort by"><option value="ovr">Sort: OVR</option>${COMPONENTS.map(c => `<option value="${c.key}"${ui.sort === c.key ? ' selected' : ''}>Sort: ${esc(c.label)}</option>`).join('')}</select>
       <button class="btn${isCustom() ? ' changed' : ''}" id="toggle">${ui.panel ? 'Hide weights' : isCustom() ? 'Weights (custom)' : 'Change weights'}</button>
       <label class="chk"><input type="checkbox" id="qual"${ui.qualified ? ' checked' : ''}> regulars only</label>
+      <label class="chk" title="Players granted an injunction or restraining order to play a fifth season"><input type="checkbox" id="court"${ui.court ? ' checked' : ''}> ⚖ court orders</label>
     </div>
     ${ui.panel ? weightsPanel(false) : ''}
     <div id="list">${playersTable()}</div>`;
@@ -344,6 +360,7 @@ function renderPlayers(root, keepPanel) {
   $('#conf', root).addEventListener('change', e => { ui.conf = e.target.value; ui.limit = 100; $('#list', root).innerHTML = playersTable(); });
   $('#sort', root).addEventListener('change', e => { ui.sort = e.target.value; $('#list', root).innerHTML = playersTable(); });
   $('#qual', root).addEventListener('change', e => { ui.qualified = e.target.checked; $('#list', root).innerHTML = playersTable(); });
+  $('#court', root).addEventListener('change', e => { ui.court = e.target.checked; ui.limit = 100; $('#list', root).innerHTML = playersTable(); });
   $('#toggle', root).addEventListener('click', () => { ui.panel = !ui.panel; renderPlayers(root); });
   $('#list', root).addEventListener('click', e => {
     if (e.target.dataset.act === 'more') { ui.limit += 100; $('#list', root).innerHTML = playersTable(); return; }
@@ -387,6 +404,7 @@ function openPlayer(id) {
         <tr class="total"><td colspan="5">OVR = ${S.scaleMean} + ${S.scaleSd} × Z</td><td>${fmt(p.ovr)}</td></tr>
       </tfoot>
     </table>
+    ${orderNote(p.id)}
     <p class="note">z is how many standard deviations he sits from the average D-I regular (clipped to ±${S.zClip}; defense is flipped so lower DRtg is positive).${S.positionRelative.length && p.grp ? ` * compared with ${posName[p.grp]} only.` : ''} “Adds” is z × weight. ${isCustom() ? 'Using your custom weights.' : 'Using default weights.'}</p>`;
   showSheet();
 }
@@ -413,6 +431,7 @@ function openTeam(id) {
       </tfoot>
     </table>
     <table class="receipt"><thead><tr><th>Roster score inputs</th><th>MPG</th><th>Adjusted</th><th>OVR</th></tr></thead><tbody>${roster}</tbody></table>
+    ${teamOrderNote(t)}
     <p class="note">Roster score is the minutes-weighted average of these players' adjusted scores. Tap a player for his math.</p>`;
   showSheet();
 }
@@ -434,7 +453,7 @@ function teamsTable() {
   const list = result.teams.filter(t => (!ui.conf || t.conf === ui.conf) && (!q || t.name.toLowerCase().includes(q)));
   const rows = list.map(t => `
     <tr data-team="${esc(t.id)}"><td class="rk">${t.rank}</td><td>${ovrChip(t.ovr, t.ovr >= 86 ? 'Elite' : t.ovr >= 73 ? 'Standout' : '')}</td>
-      <td class="who"><b>${esc(t.name)}</b><small>${esc(t.conf)}${t.wins !== null && t.wins !== undefined ? ` · ${t.wins}-${t.losses}` : ''}</small></td>
+      <td class="who"><b>${esc(t.name)}</b><small>${esc(t.conf)}${t.wins !== null && t.wins !== undefined ? ` · ${t.wins}-${t.losses}` : ''}${teamOrders(t).length ? ` · <span class="court" title="Players here were granted a court order to play this season">⚖ ${teamOrders(t).length}</span>` : ''}</small></td>
       <td class="num">${signed(t.rosterZ)}</td><td class="num">${signed(t.netZ)}</td>
       <td class="num hide-s">${signed(t.adjNet, 1)}</td><td class="num hide-s">${signed(t.sos, 1)}</td></tr>`).join('');
   return `<p class="count">${list.length} teams</p><table class="tbl"><thead><tr><th>Rk</th><th>OVR</th><th>Team</th>
